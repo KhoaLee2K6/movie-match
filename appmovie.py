@@ -14,14 +14,6 @@ Environment variables:
 Data layout:
     Place 4 MovieLens CSVs in ./data/ml-latest-small/:
         movies.csv, ratings.csv, links.csv, tags.csv
-
-Example:
-    # First time:
-    python moviematch.py setup
-    python moviematch.py serve
-
-    # Subsequent runs (after data is loaded):
-    python moviematch.py serve
 """
 
 from __future__ import annotations
@@ -38,26 +30,21 @@ ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 SOURCE_DIR = DATA_DIR / "ml-latest-small"
 
-# 4 source files from MovieLens ml-latest-small
 MOVIES_SOURCE = SOURCE_DIR / "movies.csv"
 RATINGS_SOURCE = SOURCE_DIR / "ratings.csv"
 LINKS_SOURCE = SOURCE_DIR / "links.csv"
 TAGS_SOURCE = SOURCE_DIR / "tags.csv"
 
-# 4 ready files written by build, loaded by load
 MOVIES_READY = DATA_DIR / "movies_ready.csv"
 SIMILARITIES_READY = DATA_DIR / "similarities_ready.csv"
 LINKS_READY = DATA_DIR / "links_ready.csv"
 TAGS_READY = DATA_DIR / "tags_ready.csv"
 
-# Hyperparameters for the similarity pipeline
 MIN_RATINGS_PER_MOVIE = 10
 MIN_COMMON_RATERS = 3
 SIGNIFICANCE_THRESHOLD = 10
 CANDIDATE_K = 60
 FINAL_K = 20
-
-# How many top tags to keep per movie
 MAX_TAGS_PER_MOVIE = 15
 
 DEFAULT_DATABASE_URL = (
@@ -66,7 +53,6 @@ DEFAULT_DATABASE_URL = (
 
 
 def normalize_database_url(url: str) -> str:
-    """Normalize common PostgreSQL URL forms to SQLAlchemy+psycopg3 format."""
     if url.startswith("postgres://"):
         return url.replace("postgres://", "postgresql+psycopg://", 1)
     if url.startswith("postgresql://"):
@@ -80,7 +66,7 @@ DATABASE_URL = normalize_database_url(
 
 
 # ============================================================================
-# SCHEMA (embedded SQL)
+# SCHEMA
 # ============================================================================
 
 SCHEMA_SQL = """
@@ -137,11 +123,10 @@ CREATE INDEX IF NOT EXISTS idx_tags_movie_count
 
 
 # ============================================================================
-# PIPELINE 1: BUILD (4 MovieLens CSVs -> 4 ready CSVs)
+# BUILD
 # ============================================================================
 
 def build_pipeline() -> None:
-    """Run item-item collaborative filtering and write the ready CSVs."""
     import numpy as np
     import pandas as pd
     from scipy.sparse import csr_matrix
@@ -157,57 +142,43 @@ def build_pipeline() -> None:
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    # ---- 1) movies.csv ----
     movies = pd.read_csv(
         MOVIES_SOURCE,
         usecols=["movieId", "title", "genres"],
         dtype={"movieId": "int32", "title": "string", "genres": "string"},
     )
-
-    # ---- 2) ratings.csv ----
     ratings = pd.read_csv(
         RATINGS_SOURCE,
         usecols=["userId", "movieId", "rating"],
         dtype={"userId": "int32", "movieId": "int32", "rating": "float32"},
     )
-
-    # ---- 3) links.csv ----
     links = pd.read_csv(
         LINKS_SOURCE,
         usecols=["movieId", "imdbId", "tmdbId"],
         dtype={"movieId": "int32", "imdbId": "string", "tmdbId": "Int64"},
-    )
-    links = links.rename(columns={
+    ).rename(columns={
         "movieId": "movie_id",
         "imdbId": "imdb_id",
         "tmdbId": "tmdb_id",
     })
 
-    # ---- 4) tags.csv ----
     tags = pd.read_csv(
         TAGS_SOURCE,
         usecols=["movieId", "tag"],
         dtype={"movieId": "int32", "tag": "string"},
-    )
-    tags = tags.rename(columns={"movieId": "movie_id"})
+    ).rename(columns={"movieId": "movie_id"})
     tags = tags.dropna(subset=["tag"])
     tags = tags[tags["tag"].str.len() > 0].copy()
 
-    # ---- Build the movies table ----
     stats = (
         ratings.groupby("movieId", as_index=False)["rating"]
         .agg(average_rating="mean", rating_count="count")
     )
     movie_table = movies.merge(stats, on="movieId", how="left")
-    movie_table["average_rating"] = (
-        movie_table["average_rating"].fillna(0).round(4)
-    )
-    movie_table["rating_count"] = (
-        movie_table["rating_count"].fillna(0).astype("int32")
-    )
+    movie_table["average_rating"] = movie_table["average_rating"].fillna(0).round(4)
+    movie_table["rating_count"] = movie_table["rating_count"].fillna(0).astype("int32")
     movie_table = movie_table.rename(columns={"movieId": "movie_id"})
 
-    # ---- Filter links + tags to movies present in movies.csv ----
     valid_movie_ids = set(movie_table["movie_id"].tolist())
     links = links[links["movie_id"].isin(valid_movie_ids)].copy()
     links["imdb_id"] = links["imdb_id"].where(
@@ -227,7 +198,6 @@ def build_pipeline() -> None:
     tags_agg = tags_agg.groupby("movie_id", group_keys=False).head(MAX_TAGS_PER_MOVIE)
     tags_agg = tags_agg.reset_index(drop=True)
 
-    # ---- Build the sparse (movie x user) matrix, centered per user ----
     counts = ratings.groupby("movieId").size()
     valid_ids = counts[counts >= MIN_RATINGS_PER_MOVIE].index
     filtered = ratings[ratings["movieId"].isin(valid_ids)].copy()
@@ -258,7 +228,6 @@ def build_pipeline() -> None:
 
     movie_ids_array = movie_ids.to_numpy(dtype=np.int32)
 
-    # ---- kNN over movie vectors (cosine) ----
     n_neighbors = min(CANDIDATE_K + 1, matrix.shape[0])
     model = NearestNeighbors(
         metric="cosine",
@@ -269,11 +238,9 @@ def build_pipeline() -> None:
     model.fit(matrix)
     distances, neighbor_indices = model.kneighbors(matrix)
 
-    # ---- Filter candidates, apply significance weighting, assign rank ----
     rows: list[dict] = []
     for source_index, source_movie_id in enumerate(movie_ids_array):
         candidates: list[tuple[int, float, int]] = []
-
         for distance, target_index in zip(
             distances[source_index], neighbor_indices[source_index]
         ):
@@ -282,9 +249,7 @@ def build_pipeline() -> None:
                 continue
 
             common = int(
-                observed[source_index]
-                .multiply(observed[target_index])
-                .sum()
+                observed[source_index].multiply(observed[target_index]).sum()
             )
             if common < MIN_COMMON_RATERS:
                 continue
@@ -298,7 +263,6 @@ def build_pipeline() -> None:
             candidates.append((target_movie_id, final_similarity, common))
 
         candidates.sort(key=lambda t: (t[1], t[2]), reverse=True)
-
         for rank, (target_movie_id, similarity, common) in enumerate(
             candidates[:FINAL_K], start=1
         ):
@@ -312,7 +276,6 @@ def build_pipeline() -> None:
 
     similarity_table = pd.DataFrame(rows)
 
-    # ---- Write 4 ready CSVs ----
     movie_table.to_csv(MOVIES_READY, index=False)
     similarity_table.to_csv(SIMILARITIES_READY, index=False)
     links.to_csv(LINKS_READY, index=False)
@@ -326,11 +289,10 @@ def build_pipeline() -> None:
 
 
 # ============================================================================
-# PIPELINE 2: LOAD (4 ready CSVs -> PostgreSQL via COPY)
+# LOAD
 # ============================================================================
 
 def load_db() -> None:
-    """Load the ready CSVs into PostgreSQL using COPY."""
     import psycopg
 
     for path in (MOVIES_READY, SIMILARITIES_READY, LINKS_READY, TAGS_READY):
@@ -351,13 +313,11 @@ def load_db() -> None:
                 if statement:
                     cur.execute(statement)
 
-            # Children first, then parent
             cur.execute(
                 "TRUNCATE movie_tags, movie_links, "
                 "movie_similarities, movies;"
             )
 
-            # 1) movies
             with cur.copy(
                 "COPY movies "
                 "(movie_id, title, genres, average_rating, rating_count) "
@@ -367,7 +327,6 @@ def load_db() -> None:
                     while chunk := src.read(1024 * 1024):
                         copy.write(chunk)
 
-            # 2) links
             with cur.copy(
                 "COPY movie_links (movie_id, imdb_id, tmdb_id) "
                 "FROM STDIN WITH (FORMAT CSV, HEADER TRUE)"
@@ -376,7 +335,6 @@ def load_db() -> None:
                     while chunk := src.read(1024 * 1024):
                         copy.write(chunk)
 
-            # 3) tags
             with cur.copy(
                 "COPY movie_tags (movie_id, tag, tag_count) "
                 "FROM STDIN WITH (FORMAT CSV, HEADER TRUE)"
@@ -385,7 +343,6 @@ def load_db() -> None:
                     while chunk := src.read(1024 * 1024):
                         copy.write(chunk)
 
-            # 4) similarities
             with cur.copy(
                 "COPY movie_similarities "
                 "(movie_id, similar_movie_id, similarity, "
@@ -419,19 +376,16 @@ def load_db() -> None:
 
 
 # ============================================================================
-# WEB APP (FastAPI + inline Jinja2 templates + inline CSS)
+# WEB APP
 # ============================================================================
 
 def create_app():
-    """Build the FastAPI app. Imports are deferred so `build`/`load`
-    still work in environments without web dependencies."""
     from fastapi import Depends, FastAPI, HTTPException, Query
     from fastapi.responses import HTMLResponse
     from jinja2 import DictLoader, Environment
     from sqlalchemy import bindparam, create_engine, text
-    from sqlalchemy.orm import Session, sessionmaker
+    from sqlalchemy.orm import sessionmaker
 
-    # ---- DB engine ----
     engine = create_engine(
         DATABASE_URL,
         pool_pre_ping=True,
@@ -448,7 +402,16 @@ def create_app():
         expire_on_commit=False,
     )
 
-    # ---- DB dependency ----
+    # --- Tự tạo các bảng còn thiếu (tránh UndefinedTable khi nâng cấp schema) ---
+    try:
+        with engine.begin() as conn:
+            for statement in SCHEMA_SQL.split(";"):
+                statement = statement.strip()
+                if statement:
+                    conn.execute(text(statement))
+    except Exception as exc:
+        print(f"[MovieMatch] WARN: schema init failed: {exc}")
+
     def get_db():
         db = SessionLocal()
         try:
@@ -456,7 +419,6 @@ def create_app():
         finally:
             db.close()
 
-    # ---- SQL queries ----
     SEARCH_MOVIES = text("""
         SELECT movie_id, title, genres, average_rating, rating_count
         FROM movies
@@ -496,7 +458,6 @@ def create_app():
         ORDER BY movie_id, tag_count DESC
     """)
 
-    # ---- Inline templates (Jinja2) ----
     BASE_HTML = """<!doctype html>
 <html lang="vi">
 <head>
@@ -692,8 +653,7 @@ def create_app():
         autoescape=True,
     )
 
-    # ---- helper: fetch tags for a list of movie ids ----
-    def fetch_tags(db: Session, movie_ids: list[int]) -> dict[int, list[str]]:
+    def fetch_tags(db, movie_ids: list[int]) -> dict[int, list[str]]:
         if not movie_ids:
             return {}
         stmt = GET_TAGS_FOR_MOVIES.bindparams(
@@ -705,7 +665,6 @@ def create_app():
             result.setdefault(int(row["movie_id"]), []).append(row["tag"])
         return result
 
-    # ---- FastAPI app ----
     app = FastAPI(
         title="MovieMatch",
         description=(
@@ -715,10 +674,11 @@ def create_app():
         version="1.0.0",
     )
 
+    # Bỏ annotation `: Session` vì Session import cục bộ + future annotations
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def home(
         q: str = Query(default="", max_length=100),
-        db: Session = Depends(get_db),
+        db=Depends(get_db),
     ):
         movies = []
         clean_query = q.strip()
@@ -742,7 +702,7 @@ def create_app():
     )
     def recommendation_page(
         movie_id: int,
-        db: Session = Depends(get_db),
+        db=Depends(get_db),
     ):
         movie = db.execute(
             GET_MOVIE, {"movie_id": movie_id}
@@ -760,7 +720,6 @@ def create_app():
             ).mappings().all()
         ]
 
-        # Attach tags for selected movie + all recommendations
         all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
         tags_map = fetch_tags(db, all_ids)
 
@@ -779,7 +738,7 @@ def create_app():
     def search_movies_api(
         q: str = Query(min_length=1, max_length=100),
         limit: int = Query(default=10, ge=1, le=50),
-        db: Session = Depends(get_db),
+        db=Depends(get_db),
     ):
         rows = db.execute(
             SEARCH_MOVIES,
@@ -794,7 +753,7 @@ def create_app():
     def similar_movies_api(
         movie_id: int,
         limit: int = Query(default=20, ge=1, le=20),
-        db: Session = Depends(get_db),
+        db=Depends(get_db),
     ):
         movie = db.execute(
             GET_MOVIE, {"movie_id": movie_id}
@@ -826,9 +785,25 @@ def create_app():
         }
 
     @app.get("/health", include_in_schema=False)
-    def health(db: Session = Depends(get_db)):
-        db.execute(text("SELECT 1"))
-        return {"status": "ok", "database": "connected"}
+    def health(db=Depends(get_db)):
+        try:
+            db.execute(text("SELECT 1"))
+            tables = {}
+            for t in ("movies", "movie_links", "movie_tags", "movie_similarities"):
+                tables[t] = db.execute(
+                    text(f"SELECT COUNT(*) FROM {t}")
+                ).scalar()
+            return {
+                "status": "ok",
+                "database": "connected",
+                "tables": tables,
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "database": "error",
+                "detail": str(exc),
+            }
 
     return app
 
@@ -867,3 +842,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    
