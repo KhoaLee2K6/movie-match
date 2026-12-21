@@ -324,23 +324,8 @@ def create_app():
     from fastapi import Depends, FastAPI, HTTPException, Query
     from fastapi.responses import HTMLResponse
     from jinja2 import DictLoader, Environment
-    from sqlalchemy import (
-        CheckConstraint,
-        ForeignKey,
-        Integer,
-        Float,
-        SmallInteger,
-        Text,
-        create_engine,
-        text,
-    )
-    from sqlalchemy.orm import (
-        DeclarativeBase,
-        Mapped,
-        Session,
-        mapped_column,
-        sessionmaker,
-    )
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session, sessionmaker
 
     # ---- DB engine ----
     engine = create_engine(
@@ -358,42 +343,6 @@ def create_app():
         autocommit=False,
         expire_on_commit=False,
     )
-
-    # ---- ORM models (kept for reference; tables are created by load_db) ----
-    class Base(DeclarativeBase):
-        pass
-
-    class Movie(Base):
-        __tablename__ = "movies"
-        movie_id: Mapped[int] = mapped_column(Integer, primary_key=True)
-        title: Mapped[str] = mapped_column(Text, nullable=False, index=True)
-        genres: Mapped[str] = mapped_column(Text, nullable=False, default="")
-        average_rating: Mapped[float] = mapped_column(
-            Float, nullable=False, default=0
-        )
-        rating_count: Mapped[int] = mapped_column(
-            Integer, nullable=False, default=0
-        )
-
-    class MovieSimilarity(Base):
-        __tablename__ = "movie_similarities"
-        __table_args__ = (
-            CheckConstraint("movie_id <> similar_movie_id"),
-            CheckConstraint("similarity >= -1 AND similarity <= 1"),
-        )
-        movie_id: Mapped[int] = mapped_column(
-            ForeignKey("movies.movie_id", ondelete="CASCADE"),
-            primary_key=True,
-        )
-        similar_movie_id: Mapped[int] = mapped_column(
-            ForeignKey("movies.movie_id", ondelete="CASCADE"),
-            primary_key=True,
-        )
-        similarity: Mapped[float] = mapped_column(Float, nullable=False)
-        common_raters: Mapped[int] = mapped_column(
-            SmallInteger, nullable=False
-        )
-        rank: Mapped[int] = mapped_column(SmallInteger, nullable=False)
 
     # ---- DB dependency ----
     def get_db():
@@ -700,6 +649,7 @@ def create_app():
         return {"status": "ok", "database": "connected"}
 
     return app
+
 
 # ============================================================================
 # MODULE-LEVEL ASGI APP
