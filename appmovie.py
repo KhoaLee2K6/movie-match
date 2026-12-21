@@ -19,64 +19,29 @@ Data layout:
 ================================================================================
 SETUP — LINUX / MACOS (bash / zsh)
 ================================================================================
-    # 1) Create database (requires PostgreSQL installed locally)
     createdb moviematch
-    # or: psql -U postgres -c "CREATE DATABASE moviematch;"
-
-    # 2) Export connection string
     export DATABASE_URL='postgresql+psycopg://postgres:postgres@localhost:5432/moviematch'
-
-    # 3) Build ready CSVs from MovieLens sources (needs pandas/numpy/scipy/sklearn)
     python moviematch.py build
-
-    # 4) Load CSVs into PostgreSQL
     python moviematch.py load
-
-    # 5) Run web server
     python moviematch.py serve
-
-    # 6) Open http://localhost:8000
 
 ================================================================================
 SETUP — WINDOWS POWERSHELL
 ================================================================================
-    # 1) Create database (run in a shell where psql/createdb is in PATH)
     createdb moviematch
-    # or: psql -U postgres -c "CREATE DATABASE moviematch;"
-
-    # 2) Set environment variable for THIS session
     $env:DATABASE_URL = 'postgresql+psycopg://postgres:postgres@localhost:5432/moviematch'
-
-    # 3) Build + load + serve (or run each step separately)
     python moviematch.py build
     python moviematch.py load
     python moviematch.py serve
-
-    # Note: in PowerShell, `export` does NOT exist. Use `$env:VAR = 'value'`.
-    # Note: `$env:` only lasts for the current PowerShell window. Use
-    #       System Properties → Environment Variables, or
-    #       `[Environment]::SetEnvironmentVariable('DATABASE_URL', '...', 'User')`
-    #       for a permanent setting.
 
 ================================================================================
 SETUP — WINDOWS CMD (Command Prompt)
 ================================================================================
-    # 1) Create database
     createdb moviematch
-    # or: psql -U postgres -c "CREATE DATABASE moviematch;"
-
-    # 2) Set environment variable for THIS session
     set DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/moviematch
-
-    # 3) Build + load + serve
     python moviematch.py build
     python moviematch.py load
     python moviematch.py serve
-
-    # Note: CMD uses `set VAR=value` — NO quotes around value, NO `$env:`.
-    # Note: `set` only lasts for the current CMD window. For a permanent setting:
-    #       setx DATABASE_URL "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
-    #       (then open a NEW CMD window for it to take effect)
 
 ================================================================================
 DEPLOY — RENDER.COM
@@ -90,7 +55,6 @@ DEPLOY — RENDER.COM
     5) Commit the 4 ready CSVs (movies_ready.csv, links_ready.csv,
        tags_ready.csv, similarities_ready.csv) to the repo, then in
        Render Shell run:  python moviematch.py load
-       (pandas/numpy/scipy/sklearn are NOT in requirements.txt — build locally.)
     6) Verify:  https://<app>.onrender.com/health
 """
 
@@ -516,6 +480,180 @@ def print_setup_help() -> None:
 
 
 # ============================================================================
+# FALLBACK STORE (for UI when PostgreSQL is unavailable)
+# ============================================================================
+
+def build_fallback_store() -> dict:
+    """Load ready CSVs into memory, or use a built-in demo set.
+
+    Guarantees that clicking 'Tìm phim' never returns 500 when DB is down.
+    """
+    import csv
+
+    movies_by_id: dict[int, dict] = {}
+    links_by_id: dict[int, dict] = {}
+    tags_by_id: dict[int, list[str]] = {}
+    similar_by_id: dict[int, list[dict]] = {}
+
+    try:
+        if MOVIES_READY.exists():
+            with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        mid = int(row["movie_id"])
+                    except Exception:
+                        continue
+                    movies_by_id[mid] = {
+                        "movie_id": mid,
+                        "title": row.get("title") or "",
+                        "genres": row.get("genres") or "",
+                        "average_rating": float(row.get("average_rating") or 0),
+                        "rating_count": int(float(row.get("rating_count") or 0)),
+                    }
+
+        if LINKS_READY.exists():
+            with LINKS_READY.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        mid = int(row["movie_id"])
+                    except Exception:
+                        continue
+                    imdb = row.get("imdb_id") or None
+                    if isinstance(imdb, str) and imdb.strip().lower() in ("", "nan", "none"):
+                        imdb = None
+                    tmdb_raw = row.get("tmdb_id")
+                    tmdb = None
+                    if tmdb_raw not in (None, "", "nan", "None"):
+                        try:
+                            tmdb = int(float(tmdb_raw))
+                        except Exception:
+                            tmdb = None
+                    links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
+
+        if TAGS_READY.exists():
+            with TAGS_READY.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        mid = int(row["movie_id"])
+                    except Exception:
+                        continue
+                    tag = (row.get("tag") or "").strip()
+                    if tag:
+                        tags_by_id.setdefault(mid, []).append(tag)
+
+        if SIMILARITIES_READY.exists():
+            with SIMILARITIES_READY.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        mid = int(row["movie_id"])
+                        smid = int(row["similar_movie_id"])
+                        sim = float(row["similarity"])
+                        common = int(float(row["common_raters"]))
+                        rank = int(float(row["rank"]))
+                    except Exception:
+                        continue
+                    similar_by_id.setdefault(mid, []).append({
+                        "movie_id": smid,
+                        "similar_movie_id": smid,
+                        "similarity": sim,
+                        "common_raters": common,
+                        "rank": rank,
+                    })
+            for mid in similar_by_id:
+                similar_by_id[mid].sort(key=lambda r: r["rank"])
+    except Exception as exc:
+        print(f"[MovieMatch] WARN: fallback CSV load failed: {exc}")
+
+    if not movies_by_id:
+        demo_movies = [
+            (1, "Toy Story (1995)", "Adventure|Animation|Children|Comedy|Fantasy", 3.92, 215),
+            (2, "Jumanji (1995)", "Adventure|Children|Fantasy", 3.39, 110),
+            (3, "Grumpier Old Men (1995)", "Comedy|Romance", 3.25, 52),
+            (6, "Heat (1995)", "Action|Crime|Thriller", 3.95, 120),
+            (10, "GoldenEye (1995)", "Action|Adventure|Thriller", 3.55, 88),
+            (260, "Star Wars: Episode IV - A New Hope (1977)", "Action|Adventure|Sci-Fi", 4.23, 250),
+            (296, "Pulp Fiction (1994)", "Comedy|Crime|Drama|Thriller", 4.19, 300),
+            (318, "Shawshank Redemption, The (1994)", "Crime|Drama", 4.43, 317),
+            (356, "Forrest Gump (1994)", "Comedy|Drama|Romance|War", 4.08, 250),
+            (589, "Terminator 2: Judgment Day (1991)", "Action|Sci-Fi|Thriller", 4.02, 210),
+            (858, "Godfather, The (1972)", "Crime|Drama", 4.29, 180),
+            (1036, "Jurassic Park (1993)", "Action|Adventure|Sci-Fi|Thriller", 3.77, 160),
+            (1198, "Raiders of the Lost Ark (1981)", "Action|Adventure", 4.16, 190),
+            (1214, "Alien (1979)", "Horror|Sci-Fi", 4.12, 170),
+            (2571, "Matrix, The (1999)", "Action|Sci-Fi|Thriller", 4.19, 280),
+        ]
+        demo_links = {
+            1: ("0114709", 862),
+            2: ("0113497", 8844),
+            3: ("0113228", 15602),
+            6: ("0113277", 949),
+            10: ("0113189", 710),
+            260: ("0076759", 11),
+            296: ("0110912", 680),
+            318: ("0111161", 278),
+            356: ("0109830", 13),
+            589: ("0103064", 280),
+            858: ("0068646", 238),
+            1036: ("0107290", 329),
+            1198: ("0082971", 85),
+            1214: ("0078748", 348),
+            2571: ("0133093", 603),
+        }
+        demo_tags = {
+            1: ["pixar", "toys", "funny"],
+            260: ["sci-fi", "classic", "space"],
+            296: ["pulp", "crime", "tarantino"],
+            318: ["prison", "drama", "hope"],
+            2571: ["cyberpunk", "action", "sci-fi"],
+        }
+        for mid, title, genres, avg, cnt in demo_movies:
+            movies_by_id[mid] = {
+                "movie_id": mid,
+                "title": title,
+                "genres": genres,
+                "average_rating": avg,
+                "rating_count": cnt,
+            }
+            imdb, tmdb = demo_links.get(mid, (None, None))
+            links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
+            tags_by_id[mid] = demo_tags.get(mid, [])
+
+        demo_similar = {
+            1: [(2, 0.45, 40, 1), (1036, 0.38, 35, 2), (260, 0.35, 30, 3)],
+            260: [(2571, 0.52, 60, 1), (1198, 0.48, 55, 2), (1214, 0.41, 42, 3)],
+            296: [(858, 0.50, 70, 1), (318, 0.44, 50, 2), (6, 0.39, 38, 3)],
+            2571: [(260, 0.52, 60, 1), (589, 0.47, 45, 2), (1214, 0.40, 36, 3)],
+        }
+        for mid, lst in demo_similar.items():
+            similar_by_id[mid] = [
+                {
+                    "movie_id": mid,
+                    "similar_movie_id": smid,
+                    "similarity": sim,
+                    "common_raters": common,
+                    "rank": rank,
+                }
+                for smid, sim, common, rank in lst
+            ]
+            for smid, sim, common, rank in lst:
+                if smid not in similar_by_id:
+                    similar_by_id[smid] = [{
+                        "movie_id": smid,
+                        "similar_movie_id": mid,
+                        "similarity": sim,
+                        "common_raters": common,
+                        "rank": 1,
+                    }]
+
+    return {
+        "movies": movies_by_id,
+        "links": links_by_id,
+        "tags": tags_by_id,
+        "similarities": similar_by_id,
+    }
+
+
+# ============================================================================
 # WEB APP
 # ============================================================================
 
@@ -552,6 +690,61 @@ def create_app():
     except Exception as exc:
         print(f"[MovieMatch] WARN: schema init failed: {exc}")
         print("[MovieMatch] HINT: check DATABASE_URL env variable.")
+
+    fallback = build_fallback_store()
+
+    def normalize_movie_row(row) -> dict:
+        d = dict(row)
+        d["average_rating"] = float(d.get("average_rating") or 0.0)
+        d["rating_count"] = int(float(d.get("rating_count") or 0))
+        if "similarity" in d:
+            d["similarity"] = float(d.get("similarity") or 0.0)
+        if "common_raters" in d:
+            d["common_raters"] = int(float(d.get("common_raters") or 0))
+        if "rank" in d:
+            d["rank"] = int(float(d.get("rank") or 0))
+        return d
+
+    def fallback_search(query: str, limit: int = 20) -> list[dict]:
+        q = query.lower().strip()
+        found = [
+            normalize_movie_row(m)
+            for m in fallback["movies"].values()
+            if q in (m.get("title") or "").lower()
+        ]
+        found.sort(
+            key=lambda m: (m["rating_count"], m["average_rating"]),
+            reverse=True,
+        )
+        return found[:limit]
+
+    def fallback_get_movie(movie_id: int) -> dict | None:
+        m = fallback["movies"].get(movie_id)
+        if not m:
+            return None
+        l = fallback["links"].get(movie_id, {})
+        return normalize_movie_row({
+            **m,
+            "imdb_id": l.get("imdb_id"),
+            "tmdb_id": l.get("tmdb_id"),
+        })
+
+    def fallback_get_similar(movie_id: int, limit: int = 20) -> list[dict]:
+        sims = fallback["similarities"].get(movie_id, [])[:limit]
+        out = []
+        for s in sims:
+            target = fallback_get_movie(s["similar_movie_id"])
+            if target:
+                out.append(normalize_movie_row({
+                    **target,
+                    "similarity": s["similarity"],
+                    "common_raters": s["common_raters"],
+                    "rank": s["rank"],
+                }))
+        return out
+
+    def fallback_fetch_tags(movie_ids: list[int]) -> dict[int, list[str]]:
+        return {mid: fallback["tags"].get(mid, []) for mid in movie_ids}
 
     def get_db():
         db = SessionLocal()
@@ -629,6 +822,12 @@ def create_app():
       width: min(1040px, calc(100% - 40px));
       margin: 0 auto; padding: 52px 0;
     }
+    .notice {
+      margin-bottom: 20px; padding: 14px 18px;
+      border-radius: 14px;
+      background: #fff8e6; border: 1px solid #f5d06f; color: #7a5b00;
+      font-size: .92rem; line-height: 1.45;
+    }
     .hero, .selected {
       padding: 44px; border-radius: 24px;
       background: #ece9ff; margin-bottom: 34px;
@@ -650,6 +849,19 @@ def create_app():
       color: #fff; background: var(--accent);
       font-weight: 700; cursor: pointer;
     }
+    button:hover { opacity: .94; }
+    .chips {
+      display: flex; flex-wrap: wrap; align-items: center;
+      gap: 8px; margin-top: 14px; font-size: .85rem; color: var(--muted);
+    }
+    .chip {
+      display: inline-block; padding: 5px 12px;
+      border-radius: 999px; border: 1px solid #d7d0ff;
+      background: #fff; color: var(--accent);
+      text-decoration: none; font-weight: 600;
+      font-size: .82rem;
+    }
+    .chip:hover { background: #f3f0ff; }
     .grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
@@ -662,6 +874,7 @@ def create_app():
       text-decoration: none;
       box-shadow: 0 6px 24px rgba(16,24,40,.05);
     }
+    .card:hover { border-color: #cfc6ff; }
     .card h3 { margin: 0 0 10px; }
     .card p, .card small { color: var(--muted); }
     .rank {
@@ -692,6 +905,13 @@ def create_app():
     <a class="docs-link" href="/docs">API Docs</a>
   </header>
   <main class="container">
+    {% if using_fallback %}
+    <div class="notice">
+      <strong>Chế độ dữ liệu dự phòng:</strong>
+      Chưa kết nối được PostgreSQL (kiểm tra biến môi trường <code>DATABASE_URL</code> trên Render).
+      Bạn vẫn có thể tìm phim và xem gợi ý bình thường bằng dữ liệu CSV/mẫu tích hợp.
+    </div>
+    {% endif %}
     {% block content %}{% endblock %}
   </main>
 </body>
@@ -705,10 +925,19 @@ def create_app():
   <p class="eyebrow">MOVIELENS RECOMMENDER</p>
   <h1>Tim mot bo phim ban thich</h1>
   <p>Chon mot phim de xem cac phim co mau danh gia tuong tu.</p>
-  <form class="search" method="get" action="/">
-    <input name="q" value="{{ query }}" placeholder="Vi du: Toy Story" required>
+  <form class="search" method="get" action="/"
+        onsubmit="const v=(this.q.value||'').trim(); if(!v){this.q.focus(); return false;} this.querySelector('button').textContent='Dang tim...'; return true;">
+    <input name="q" value="{{ query }}" placeholder="Vi du: Toy Story" required minlength="1">
     <button type="submit">Tim phim</button>
   </form>
+  <div class="chips">
+    <span>Goi y nhanh:</span>
+    <a class="chip" href="/?q=Toy+Story">Toy Story</a>
+    <a class="chip" href="/?q=Matrix">Matrix</a>
+    <a class="chip" href="/?q=Star+Wars">Star Wars</a>
+    <a class="chip" href="/?q=Pulp+Fiction">Pulp Fiction</a>
+    <a class="chip" href="/?q=Forrest+Gump">Forrest Gump</a>
+  </div>
 </section>
 {% if query %}
 <section>
@@ -720,14 +949,14 @@ def create_app():
         <h3>{{ movie.title }}</h3>
         <p>{{ movie.genres | replace('|', ' / ') }}</p>
         <small>
-          {{ "%.2f" | format(movie.average_rating) }}/5 /
-          {{ movie.rating_count }} luot
+          {{ "%.2f" | format(movie.average_rating or 0) }}/5 /
+          {{ movie.rating_count or 0 }} luot
         </small>
       </a>
       {% endfor %}
     </div>
   {% else %}
-    <p>Khong tim thay phim phu hop.</p>
+    <p>Khong tim thay phim phu hop. Thu tim voi tu khoa khac nhu <em>Toy Story</em>, <em>Matrix</em>, <em>Star Wars</em>.</p>
   {% endif %}
 </section>
 {% endif %}
@@ -748,8 +977,8 @@ def create_app():
   </div>
   {% endif %}
   <small>
-    {{ "%.2f" | format(movie.average_rating) }}/5 /
-    {{ movie.rating_count }} luot danh gia
+    {{ "%.2f" | format(movie.average_rating or 0) }}/5 /
+    {{ movie.rating_count or 0 }} luot danh gia
   </small>
   {% if movie.imdb_id %}
   <br><a class="imdb" href="https://www.imdb.com/title/tt{{ movie.imdb_id }}/" target="_blank" rel="noopener">View on IMDb &rarr;</a>
@@ -769,9 +998,9 @@ def create_app():
       </div>
       {% endif %}
       <small>
-        Tuong dong {{ "%.3f" | format(item.similarity) }} /
-        {{ item.common_raters }} nguoi danh gia chung /
-        {{ "%.2f" | format(item.average_rating) }}/5
+        Tuong dong {{ "%.3f" | format(item.similarity or 0) }} /
+        {{ item.common_raters or 0 }} nguoi danh gia chung /
+        {{ "%.2f" | format(item.average_rating or 0) }}/5
       </small>
       {% if item.imdb_id %}
       <br><a class="imdb" href="https://www.imdb.com/title/tt{{ item.imdb_id }}/" target="_blank" rel="noopener">IMDb &rarr;</a>
@@ -821,17 +1050,24 @@ def create_app():
         db=Depends(get_db),
     ):
         movies = []
+        using_fallback = False
         clean_query = q.strip()
         if clean_query:
-            rows = db.execute(
-                SEARCH_MOVIES,
-                {"pattern": f"%{clean_query}%", "limit": 20},
-            ).mappings().all()
-            movies = [dict(row) for row in rows]
+            try:
+                rows = db.execute(
+                    SEARCH_MOVIES,
+                    {"pattern": f"%{clean_query}%", "limit": 20},
+                ).mappings().all()
+                movies = [normalize_movie_row(row) for row in rows]
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: search fell back to local data: {exc}")
+                using_fallback = True
+                movies = fallback_search(clean_query, 20)
 
         html = env.get_template("index.html").render(
             query=clean_query,
             movies=movies,
+            using_fallback=using_fallback,
         )
         return HTMLResponse(html)
 
@@ -844,33 +1080,52 @@ def create_app():
         movie_id: int,
         db=Depends(get_db),
     ):
-        movie = db.execute(
-            GET_MOVIE, {"movie_id": movie_id}
-        ).mappings().first()
-        if movie is None:
-            raise HTTPException(
-                status_code=404, detail="Khong tim thay phim."
-            )
+        using_fallback = False
+        try:
+            movie = db.execute(
+                GET_MOVIE, {"movie_id": movie_id}
+            ).mappings().first()
+            if movie is None:
+                raise HTTPException(
+                    status_code=404, detail="Khong tim thay phim."
+                )
 
-        recommendations = [
-            dict(row)
-            for row in db.execute(
-                GET_SIMILAR_MOVIES,
-                {"movie_id": movie_id, "limit": 20},
-            ).mappings().all()
-        ]
+            recommendations = [
+                normalize_movie_row(row)
+                for row in db.execute(
+                    GET_SIMILAR_MOVIES,
+                    {"movie_id": movie_id, "limit": 20},
+                ).mappings().all()
+            ]
 
-        all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
-        tags_map = fetch_tags(db, all_ids)
+            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
+            tags_map = fetch_tags(db, all_ids)
 
-        movie_dict = dict(movie)
-        movie_dict["tags"] = tags_map.get(movie_id, [])
-        for rec in recommendations:
-            rec["tags"] = tags_map.get(rec["movie_id"], [])
+            movie_dict = normalize_movie_row(movie)
+            movie_dict["tags"] = tags_map.get(movie_id, [])
+            for rec in recommendations:
+                rec["tags"] = tags_map.get(rec["movie_id"], [])
+        except HTTPException:
+            raise
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: recommendations fell back to local data: {exc}")
+            using_fallback = True
+            movie_dict = fallback_get_movie(movie_id)
+            if movie_dict is None:
+                raise HTTPException(
+                    status_code=404, detail="Khong tim thay phim."
+                )
+            recommendations = fallback_get_similar(movie_id, 20)
+            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
+            tags_map = fallback_fetch_tags(all_ids)
+            movie_dict["tags"] = tags_map.get(movie_id, [])
+            for rec in recommendations:
+                rec["tags"] = tags_map.get(rec["movie_id"], [])
 
         html = env.get_template("recommendations.html").render(
             movie=movie_dict,
             recommendations=recommendations,
+            using_fallback=using_fallback,
         )
         return HTMLResponse(html)
 
@@ -880,11 +1135,14 @@ def create_app():
         limit: int = Query(default=10, ge=1, le=50),
         db=Depends(get_db),
     ):
-        rows = db.execute(
-            SEARCH_MOVIES,
-            {"pattern": f"%{q.strip()}%", "limit": limit},
-        ).mappings().all()
-        return [dict(row) for row in rows]
+        try:
+            rows = db.execute(
+                SEARCH_MOVIES,
+                {"pattern": f"%{q.strip()}%", "limit": limit},
+            ).mappings().all()
+            return [normalize_movie_row(row) for row in rows]
+        except Exception:
+            return fallback_search(q, limit)
 
     @app.get(
         "/api/movies/{movie_id}/similar",
@@ -895,29 +1153,44 @@ def create_app():
         limit: int = Query(default=20, ge=1, le=20),
         db=Depends(get_db),
     ):
-        movie = db.execute(
-            GET_MOVIE, {"movie_id": movie_id}
-        ).mappings().first()
-        if movie is None:
-            raise HTTPException(
-                status_code=404, detail="Khong tim thay phim."
-            )
+        try:
+            movie = db.execute(
+                GET_MOVIE, {"movie_id": movie_id}
+            ).mappings().first()
+            if movie is None:
+                raise HTTPException(
+                    status_code=404, detail="Khong tim thay phim."
+                )
 
-        recommendations = [
-            dict(row)
-            for row in db.execute(
-                GET_SIMILAR_MOVIES,
-                {"movie_id": movie_id, "limit": limit},
-            ).mappings().all()
-        ]
+            recommendations = [
+                normalize_movie_row(row)
+                for row in db.execute(
+                    GET_SIMILAR_MOVIES,
+                    {"movie_id": movie_id, "limit": limit},
+                ).mappings().all()
+            ]
 
-        all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
-        tags_map = fetch_tags(db, all_ids)
+            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
+            tags_map = fetch_tags(db, all_ids)
 
-        movie_dict = dict(movie)
-        movie_dict["tags"] = tags_map.get(movie_id, [])
-        for rec in recommendations:
-            rec["tags"] = tags_map.get(rec["movie_id"], [])
+            movie_dict = normalize_movie_row(movie)
+            movie_dict["tags"] = tags_map.get(movie_id, [])
+            for rec in recommendations:
+                rec["tags"] = tags_map.get(rec["movie_id"], [])
+        except HTTPException:
+            raise
+        except Exception:
+            movie_dict = fallback_get_movie(movie_id)
+            if movie_dict is None:
+                raise HTTPException(
+                    status_code=404, detail="Khong tim thay phim."
+                )
+            recommendations = fallback_get_similar(movie_id, limit)
+            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
+            tags_map = fallback_fetch_tags(all_ids)
+            movie_dict["tags"] = tags_map.get(movie_id, [])
+            for rec in recommendations:
+                rec["tags"] = tags_map.get(rec["movie_id"], [])
 
         return {
             "movie": movie_dict,
@@ -943,6 +1216,7 @@ def create_app():
                 "status": "error",
                 "database": "error",
                 "detail": str(exc),
+                "fallback_movies": len(fallback["movies"]),
             }
 
     return app
