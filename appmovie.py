@@ -6,6 +6,7 @@ Commands:
     python moviematch.py load     # load CSVs into PostgreSQL
     python moviematch.py setup    # build + load (one-shot)
     python moviematch.py serve    # start web server (default)
+    python moviematch.py help     # print setup instructions for current OS
 
 Environment variables:
     DATABASE_URL   PostgreSQL connection string
@@ -14,6 +15,83 @@ Environment variables:
 Data layout:
     Place 4 MovieLens CSVs in ./data/ml-latest-small/:
         movies.csv, ratings.csv, links.csv, tags.csv
+
+================================================================================
+SETUP — LINUX / MACOS (bash / zsh)
+================================================================================
+    # 1) Create database (requires PostgreSQL installed locally)
+    createdb moviematch
+    # or: psql -U postgres -c "CREATE DATABASE moviematch;"
+
+    # 2) Export connection string
+    export DATABASE_URL='postgresql+psycopg://postgres:postgres@localhost:5432/moviematch'
+
+    # 3) Build ready CSVs from MovieLens sources (needs pandas/numpy/scipy/sklearn)
+    python moviematch.py build
+
+    # 4) Load CSVs into PostgreSQL
+    python moviematch.py load
+
+    # 5) Run web server
+    python moviematch.py serve
+
+    # 6) Open http://localhost:8000
+
+================================================================================
+SETUP — WINDOWS POWERSHELL
+================================================================================
+    # 1) Create database (run in a shell where psql/createdb is in PATH)
+    createdb moviematch
+    # or: psql -U postgres -c "CREATE DATABASE moviematch;"
+
+    # 2) Set environment variable for THIS session
+    $env:DATABASE_URL = 'postgresql+psycopg://postgres:postgres@localhost:5432/moviematch'
+
+    # 3) Build + load + serve (or run each step separately)
+    python moviematch.py build
+    python moviematch.py load
+    python moviematch.py serve
+
+    # Note: in PowerShell, `export` does NOT exist. Use `$env:VAR = 'value'`.
+    # Note: `$env:` only lasts for the current PowerShell window. Use
+    #       System Properties → Environment Variables, or
+    #       `[Environment]::SetEnvironmentVariable('DATABASE_URL', '...', 'User')`
+    #       for a permanent setting.
+
+================================================================================
+SETUP — WINDOWS CMD (Command Prompt)
+================================================================================
+    # 1) Create database
+    createdb moviematch
+    # or: psql -U postgres -c "CREATE DATABASE moviematch;"
+
+    # 2) Set environment variable for THIS session
+    set DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/moviematch
+
+    # 3) Build + load + serve
+    python moviematch.py build
+    python moviematch.py load
+    python moviematch.py serve
+
+    # Note: CMD uses `set VAR=value` — NO quotes around value, NO `$env:`.
+    # Note: `set` only lasts for the current CMD window. For a permanent setting:
+    #       setx DATABASE_URL "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
+    #       (then open a NEW CMD window for it to take effect)
+
+================================================================================
+DEPLOY — RENDER.COM
+================================================================================
+    1) Create a PostgreSQL instance on Render (same region as Web Service).
+    2) Copy the "Internal Database URL".
+    3) Web Service → Environment → add:
+           Key:   DATABASE_URL
+           Value: <Internal Database URL>
+    4) Redeploy.
+    5) Commit the 4 ready CSVs (movies_ready.csv, links_ready.csv,
+       tags_ready.csv, similarities_ready.csv) to the repo, then in
+       Render Shell run:  python moviematch.py load
+       (pandas/numpy/scipy/sklearn are NOT in requirements.txt — build locally.)
+    6) Verify:  https://<app>.onrender.com/health
 """
 
 from __future__ import annotations
@@ -376,6 +454,68 @@ def load_db() -> None:
 
 
 # ============================================================================
+# HELP (OS-aware setup guide)
+# ============================================================================
+
+def print_setup_help() -> None:
+    """Print setup commands tailored to the current OS."""
+    is_windows = os.name == "nt"
+    shell = os.environ.get("COMSPEC", "")
+    is_powershell = is_windows and "powershell" in shell.lower()
+
+    print("MovieMatch — setup guide for your OS")
+    print("=" * 70)
+
+    if is_windows:
+        if is_powershell:
+            print("Detected: Windows PowerShell")
+            print()
+            print("  createdb moviematch")
+            print(f"  $env:DATABASE_URL = '{DEFAULT_DATABASE_URL}'")
+            print("  python moviematch.py build")
+            print("  python moviematch.py load")
+            print("  python moviematch.py serve")
+            print()
+            print("Permanent (User scope):")
+            print("  [Environment]::SetEnvironmentVariable(")
+            print(f"    'DATABASE_URL', '{DEFAULT_DATABASE_URL}', 'User')")
+        else:
+            print("Detected: Windows CMD")
+            print()
+            print("  createdb moviematch")
+            print(f"  set DATABASE_URL={DEFAULT_DATABASE_URL}")
+            print("  python moviematch.py build")
+            print("  python moviematch.py load")
+            print("  python moviematch.py serve")
+            print()
+            print("Permanent (User scope):")
+            print(f'  setx DATABASE_URL "{DEFAULT_DATABASE_URL}"')
+            print("  (then open a NEW CMD window)")
+    else:
+        print("Detected: Linux / macOS (bash / zsh)")
+        print()
+        print("  createdb moviematch")
+        print(f"  export DATABASE_URL='{DEFAULT_DATABASE_URL}'")
+        print("  python moviematch.py build")
+        print("  python moviematch.py load")
+        print("  python moviematch.py serve")
+        print()
+        print("Add to ~/.bashrc or ~/.zshrc to make it permanent:")
+        print(f"  export DATABASE_URL='{DEFAULT_DATABASE_URL}'")
+
+    print()
+    print("Note: `scripts/load_to_postgres.py` does NOT exist in this project.")
+    print("      Use `python moviematch.py load` (or `setup` for build+load).")
+    print()
+    print("Render.com deploy:")
+    print("  1) Create PostgreSQL on Render, copy Internal Database URL")
+    print("  2) Web Service → Environment → DATABASE_URL = <that URL>")
+    print("  3) Commit the 4 *_ready.csv files to the repo")
+    print("  4) In Render Shell: python moviematch.py load")
+    print("  5) Open https://<your-app>.onrender.com/health")
+
+
+# ============================================================================
 # WEB APP
 # ============================================================================
 
@@ -411,6 +551,7 @@ def create_app():
                     conn.execute(text(statement))
     except Exception as exc:
         print(f"[MovieMatch] WARN: schema init failed: {exc}")
+        print("[MovieMatch] HINT: check DATABASE_URL env variable.")
 
     def get_db():
         db = SessionLocal()
@@ -674,7 +815,6 @@ def create_app():
         version="1.0.0",
     )
 
-    # Bỏ annotation `: Session` vì Session import cục bộ + future annotations
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def home(
         q: str = Query(default="", max_length=100),
@@ -829,11 +969,14 @@ def main() -> None:
     elif cmd == "setup":
         build_pipeline()
         load_db()
+    elif cmd == "help":
+        print_setup_help()
     elif cmd == "serve":
         import uvicorn
         app = create_app()
         print("MovieMatch running at http://localhost:8000")
         print("API docs at        http://localhost:8000/docs")
+        print(f"Database URL:      {DATABASE_URL}")
         uvicorn.run(app, host="0.0.0.0", port=8000)
     else:
         print(__doc__)
@@ -842,4 +985,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    
