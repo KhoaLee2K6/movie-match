@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS movies (
     movie_id       INTEGER PRIMARY KEY,
     title          TEXT NOT NULL,
     genres         TEXT NOT NULL DEFAULT '',
-    average_rating REAL NOT NULL DEFAULT 0,
+    average_rating FLOAT NOT NULL DEFAULT 0,
     rating_count   INTEGER NOT NULL DEFAULT 0,
     CHECK (average_rating >= 0 AND average_rating <= 5),
     CHECK (rating_count >= 0)
@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS movie_similarities (
         REFERENCES movies(movie_id) ON DELETE CASCADE,
     similar_movie_id  INTEGER NOT NULL
         REFERENCES movies(movie_id) ON DELETE CASCADE,
-    similarity        REAL NOT NULL,
+    similarity        FLOAT NOT NULL,
     common_raters     SMALLINT NOT NULL,
     rank              SMALLINT NOT NULL,
     PRIMARY KEY (movie_id, similar_movie_id),
@@ -328,7 +328,7 @@ def create_app():
         CheckConstraint,
         ForeignKey,
         Integer,
-        Real,
+        Float,
         SmallInteger,
         Text,
         create_engine,
@@ -369,7 +369,7 @@ def create_app():
         title: Mapped[str] = mapped_column(Text, nullable=False, index=True)
         genres: Mapped[str] = mapped_column(Text, nullable=False, default="")
         average_rating: Mapped[float] = mapped_column(
-            Real, nullable=False, default=0
+            Float, nullable=False, default=0
         )
         rating_count: Mapped[int] = mapped_column(
             Integer, nullable=False, default=0
@@ -389,7 +389,7 @@ def create_app():
             ForeignKey("movies.movie_id", ondelete="CASCADE"),
             primary_key=True,
         )
-        similarity: Mapped[float] = mapped_column(Real, nullable=False)
+        similarity: Mapped[float] = mapped_column(Float, nullable=False)
         common_raters: Mapped[int] = mapped_column(
             SmallInteger, nullable=False
         )
