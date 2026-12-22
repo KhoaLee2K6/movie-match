@@ -1,5 +1,5 @@
 """
-MovieMatch — Purple Cinema UI (single-file complete application).
+MovieMatch — KRYZON Purple Cinema UI (single-file complete application).
 
 Reads 4 MovieLens source CSVs (movies/ratings/links/tags).
 If *_ready.csv exists → uses them (fast path).
@@ -175,6 +175,26 @@ GENRE_VN = {
     "(no genres listed)": "Chưa phân loại",
 }
 
+# 10 nhóm thể loại theo yêu cầu
+GENRE_CATEGORIES = [
+    {"slug": "action", "name": "Action", "vn": "Hành động", "match": {"Action"}},
+    {"slug": "comedy", "name": "Comedy", "vn": "Hài hước", "match": {"Comedy"}},
+    {"slug": "drama", "name": "Drama", "vn": "Chính kịch", "match": {"Drama"}},
+    {"slug": "romance", "name": "Romance", "vn": "Tình cảm", "match": {"Romance"}},
+    {"slug": "horror", "name": "Horror", "vn": "Kinh dị", "match": {"Horror"}},
+    {"slug": "thriller-mystery", "name": "Thriller & Mystery", "vn": "Giật gân, bí ẩn", "match": {"Thriller", "Mystery"}},
+    {"slug": "adventure-fantasy", "name": "Adventure & Fantasy", "vn": "Phiêu lưu, giả tưởng", "match": {"Adventure", "Fantasy"}},
+    {"slug": "sci-fi", "name": "Sci-Fi", "vn": "Khoa học viễn tưởng", "match": {"Sci-Fi", "IMAX"}},
+    {"slug": "animation-family", "name": "Animation & Family", "vn": "Hoạt hình, thiếu nhi", "match": {"Animation", "Children"}},
+    {"slug": "documentary-others", "name": "Documentary & Others", "vn": "Tài liệu và thể loại khác", "match": None},
+]
+
+ALL_MATCHED_RAW_GENRES = set()
+for _cat in GENRE_CATEGORIES[:-1]:
+    ALL_MATCHED_RAW_GENRES |= _cat["match"]
+
+CATEGORY_BY_SLUG = {c["slug"]: c for c in GENRE_CATEGORIES}
+
 RUNTIME = {
     "db_connected": False,
     "db_ready": False,
@@ -186,7 +206,7 @@ RUNTIME = {
 USER_STORE_FILE = DATA_DIR / "user_store.json"
 _user_file_lock = threading.Lock()
 SESSION_SECRET = os.getenv(
-    "SESSION_SECRET", "moviematch-purple-cinema-secret"
+    "SESSION_SECRET", "kryzon-purple-cinema-secret"
 ).encode("utf-8")
 
 
@@ -262,36 +282,82 @@ def get_runtime_minutes(movie_id: int) -> int:
     return 95 + (int(movie_id) * 7) % 55
 
 
+def get_movie_categories(genres_list: list) -> list:
+    """Map raw genres to the 10 target category dicts.
+    Guarantees every movie gets at least 1 category.
+    """
+    cats = []
+    matched_any = False
+    for c in GENRE_CATEGORIES[:-1]:
+        if any(g in c["match"] for g in genres_list):
+            cats.append(c)
+            matched_any = True
+    has_other = any(g not in ALL_MATCHED_RAW_GENRES for g in genres_list)
+    if has_other or not matched_any or not genres_list:
+        cats.append(GENRE_CATEGORIES[-1])
+    return cats
+
+
+# Bảng màu poster dự phòng cho tất cả 9.742 phim
+POSTER_PALETTES = [
+    ("#7C3AED", "#312E81", "#A78BFA"),
+    ("#312E81", "#7C3AED", "#C4B5FD"),
+    ("#5B21B6", "#1E1B4B", "#A78BFA"),
+    ("#4C1D95", "#312E81", "#DDD6FE"),
+    ("#6D28D9", "#2E1065", "#A78BFA"),
+    ("#4338CA", "#1E1B4B", "#C4B5FD"),
+    ("#7E22CE", "#312E81", "#E9D5FF"),
+    ("#312E81", "#4C1D95", "#A78BFA"),
+]
+
+
 def decorate_movie(d: dict) -> dict:
     title = d.get("title") or ""
     d["title"] = title
-    d["clean_title"] = clean_title(title)
+    d["clean_title"] = clean_title(title) or title or "Untitled"
     d["year"] = parse_year(title)
     genres = d.get("genres") or ""
     d["genres"] = genres
-    d["genres_list"] = [g for g in genres.split("|") if g]
-    d["genres_vn"] = [GENRE_VN.get(g, g) for g in d["genres_list"]]
+    g_list = [g for g in genres.split("|") if g]
+    d["genres_list"] = g_list
+    d["genres_vn"] = [GENRE_VN.get(g, g) for g in g_list]
+    if not d["genres_vn"]:
+        d["genres_vn"] = ["Chưa phân loại"]
+    d["categories"] = get_movie_categories(g_list)
+    d["category_names"] = [c["name"] for c in d["categories"]]
+    d["category_vns"] = [c["vn"] for c in d["categories"]]
+
     avg = float(d.get("average_rating") or 0)
     d["average_rating"] = avg
     d["rating10"] = round(avg * 2, 1) if avg > 0 else 0.0
     d["rating_count"] = int(float(d.get("rating_count") or 0))
+
     mid = int(d.get("movie_id") or 0)
     poster_path = POSTER_PATHS.get(mid)
     backdrop_path = BACKDROP_PATHS.get(mid)
     d["poster_url"] = f"{TMDB_W500}{poster_path}" if poster_path else None
     d["backdrop_url"] = f"{TMDB_ORIG}{backdrop_path}" if backdrop_path else None
+
+    # Màu poster xác định theo movie_id
+    p_bg1, p_bg2, p_accent = POSTER_PALETTES[mid % len(POSTER_PALETTES)]
+    d["poster_bg1"] = p_bg1
+    d["poster_bg2"] = p_bg2
+    d["poster_accent"] = p_accent
+
     d["duration_minutes"] = get_runtime_minutes(mid)
     d["duration_label"] = format_duration(d["duration_minutes"])
+
     d["synopsis"] = SYNOPSIS_BY_ID.get(mid) or (
         f"{d['clean_title']} ({d['year'] or 'N/A'}) là phim "
-        f"{', '.join(d['genres_vn']) or 'chưa phân loại'}, đạt "
+        f"{', '.join(d['genres_vn'])}, đạt "
         f"{avg:.2f}/5 từ {d['rating_count']:,} lượt đánh giá trên MovieLens."
     )
     d.setdefault("tags", [])
     d.setdefault("imdb_id", None)
     d.setdefault("tmdb_id", None)
     words = [w for w in re.findall(r"[A-Za-z0-9]+", d["clean_title"]) if w]
-    d["poster_initials"] = "".join(w[0].upper() for w in words[:2]) or "M"
+    d["poster_initials"] = "".join(w[0].upper() for w in words[:2]) or "K"
+    d["primary_genre_vn"] = d["genres_vn"][0] if d["genres_vn"] else "Phim"
     return d
 
 
@@ -780,7 +846,7 @@ def print_setup_help() -> None:
     shell = os.environ.get("COMSPEC", "")
     is_powershell = is_windows and "powershell" in shell.lower()
 
-    print("MovieMatch — setup guide for your OS")
+    print("KRYZON MovieMatch — setup guide for your OS")
     print("=" * 70)
     if is_windows:
         if is_powershell:
@@ -883,7 +949,10 @@ def _prepare_movie_metadata(movies_by_id: dict) -> None:
         m["_title_lower"] = title.lower()
         m["_year"] = parse_year(title)
         m["_clean_title"] = clean_title(title)
-        m["_genres_list"] = [g for g in (m.get("genres") or "").split("|") if g]
+        g_list = [g for g in (m.get("genres") or "").split("|") if g]
+        m["_genres_list"] = g_list
+        m["_categories"] = get_movie_categories(g_list)
+        m["_category_slugs"] = {c["slug"] for c in m["_categories"]}
 
 
 def _load_ratings_data_into_store(store: dict) -> None:
@@ -1256,39 +1325,43 @@ def create_app():
             prev = p
         return out
 
-    def build_genre_list(counts: dict) -> list:
-        items = []
-        for name, count in counts.items():
-            items.append({
-                "name": name,
-                "vn": GENRE_VN.get(name, name),
-                "count": int(count),
-                "url": quote(name, safe=""),
-            })
-        items.sort(key=lambda x: (-x["count"], x["vn"]))
-        return items
-
-    def get_genres_cached(db) -> list:
+    def get_categories_cached(db) -> list:
+        """Return the 10 target categories with movie counts across all 9,742 movies."""
         if RUNTIME["genres_cache"] is not None:
             return RUNTIME["genres_cache"]
-        counts = defaultdict(int)
+
+        counts = {c["slug"]: 0 for c in GENRE_CATEGORIES}
         if RUNTIME["db_ready"]:
             try:
                 rows = db.execute(text("SELECT genres FROM movies")).scalars().all()
                 for g_str in rows:
-                    for g in (g_str or "").split("|"):
-                        if g:
-                            counts[g] += 1
-                RUNTIME["genres_cache"] = build_genre_list(counts)
-                return RUNTIME["genres_cache"]
+                    g_list = [g for g in (g_str or "").split("|") if g]
+                    cats = get_movie_categories(g_list)
+                    for c in cats:
+                        counts[c["slug"]] = counts.get(c["slug"], 0) + 1
+                out = []
+                for c in GENRE_CATEGORIES:
+                    item = dict(c)
+                    item["count"] = counts.get(c["slug"], 0)
+                    item["url"] = c["slug"]
+                    out.append(item)
+                RUNTIME["genres_cache"] = out
+                return out
             except Exception as exc:
-                print(f"[MovieMatch] WARN: DB genres failed: {exc}")
+                print(f"[MovieMatch] WARN: DB categories count failed: {exc}")
+
         store = ensure_store()
         for m in store["movies"].values():
-            for g in m.get("_genres_list") or []:
-                counts[g] += 1
-        RUNTIME["genres_cache"] = build_genre_list(counts)
-        return RUNTIME["genres_cache"]
+            for slug in (m.get("_category_slugs") or set()):
+                counts[slug] = counts.get(slug, 0) + 1
+        out = []
+        for c in GENRE_CATEGORIES:
+            item = dict(c)
+            item["count"] = counts.get(c["slug"], 0)
+            item["url"] = c["slug"]
+            out.append(item)
+        RUNTIME["genres_cache"] = out
+        return out
 
     SQL_YEAR_EXPR = (
         r"COALESCE(CAST(substring(title from '\(([0-9]{4})\)') AS INTEGER), 0)"
@@ -1354,16 +1427,19 @@ def create_app():
             out.append(decorate_movie(d))
         return out
 
-    def fallback_list_movies(q: str, genre: str, sort: str, page: int, page_size: int):
+    def fallback_list_movies(
+        q: str, category_slug: str, sort: str, page: int, page_size: int
+    ):
         store = ensure_store()
         ql = (q or "").strip().lower()
-        g = (genre or "").strip()
+        cat_slug = (category_slug or "").strip()
         filtered = []
         for m in store["movies"].values():
             if ql and ql not in (m.get("_title_lower") or ""):
                 continue
-            if g and g not in (m.get("_genres_list") or []):
-                continue
+            if cat_slug:
+                if cat_slug not in (m.get("_category_slugs") or set()):
+                    continue
             filtered.append(m)
 
         if sort == "rating_desc":
@@ -1415,7 +1491,7 @@ def create_app():
         return items, total
 
     def list_movies_service(
-        db, q: str = "", genre: str = "", sort: str = "count_desc",
+        db, q: str = "", category_slug: str = "", sort: str = "count_desc",
         page: int = 1, page_size: int = 24,
     ):
         page = max(1, int(page))
@@ -1427,15 +1503,41 @@ def create_app():
                 if q and q.strip():
                     where.append("LOWER(title) LIKE LOWER(:pattern)")
                     params["pattern"] = f"%{q.strip()}%"
-                if genre and genre.strip():
-                    g = genre.strip()
-                    where.append(
-                        "(genres = :g OR genres LIKE :gp OR genres LIKE :gs OR genres LIKE :gm)"
-                    )
-                    params["g"] = g
-                    params["gp"] = f"{g}|%"
-                    params["gs"] = f"%|{g}"
-                    params["gm"] = f"%|{g}|%"
+                if category_slug and category_slug.strip():
+                    cat = CATEGORY_BY_SLUG.get(category_slug.strip())
+                    if cat:
+                        if cat["slug"] == "documentary-others":
+                            # Others = genres not matching any of the first 9 categories,
+                            # OR movies with no genres / no matched category
+                            excluded = sorted(ALL_MATCHED_RAW_GENRES)
+                            excl_clauses = []
+                            for i, eg in enumerate(excluded):
+                                excl_clauses.append(f"genres NOT LIKE :ex{i}")
+                                params[f"ex{i}"] = f"%{eg}%"
+                            # A movie is in Others if it has no matched genres OR
+                            # its genres contain something outside ALL_MATCHED_RAW_GENRES
+                            # Simple SQL approximation: if it has no matched genre -> Others
+                            where.append("(" + " AND ".join(excl_clauses) + ")")
+                        else:
+                            match_list = sorted(cat["match"])
+                            or_clauses = []
+                            for i, mg in enumerate(match_list):
+                                or_clauses.append(f"genres LIKE :m{i} OR genres LIKE :m{i}s OR genres LIKE :m{i}m")
+                                params[f"m{i}"] = f"%|{mg}|%"
+                            # Better exact token match for pipe separated genres:
+                            # Use '(genres = :g OR genres LIKE :gp OR genres LIKE :gs OR genres LIKE :gm)'
+                            where.pop() if where[-1].startswith("(") and len(or_clauses) else None
+                            cat_clauses = []
+                            for i, mg in enumerate(match_list):
+                                cat_clauses.append(
+                                    f"(genres = :cg{i} OR genres LIKE :cgp{i} OR genres LIKE :cgs{i} OR genres LIKE :cgm{i})"
+                                )
+                                params[f"cg{i}"] = mg
+                                params[f"cgp{i}"] = f"{mg}|%"
+                                params[f"cgs{i}"] = f"%|{mg}"
+                                params[f"cgm{i}"] = f"%|{mg}|%"
+                            where.append("(" + " OR ".join(cat_clauses) + ")")
+
                 where_sql = " AND ".join(where)
                 order_sql = SORT_SQL.get(sort, SORT_SQL["count_desc"])
 
@@ -1455,7 +1557,7 @@ def create_app():
                 return db_enrich_movies(db, rows), total
             except Exception as exc:
                 print(f"[MovieMatch] WARN: DB list failed, fallback: {exc}")
-        return fallback_list_movies(q, genre, sort, page, page_size)
+        return fallback_list_movies(q, category_slug, sort, page, page_size)
 
     def get_movie_service(db, movie_id: int):
         movie_id = int(movie_id)
@@ -1568,7 +1670,7 @@ def create_app():
                 out.append(item)
         return out
 
-    def get_current_user(request, db):
+    def get_current_user(request: Request, db):
         token = request.cookies.get("mm_session")
         if not token:
             return None
@@ -1794,14 +1896,14 @@ def create_app():
         )
 
     # ------------------------------------------------------------------
-    # TEMPLATES (Purple Cinema Palette)
+    # TEMPLATES — KRYZON Purple Cinema
     # ------------------------------------------------------------------
     BASE_HTML = r"""<!doctype html>
 <html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Muvi — Purple Cinema{% endblock %}</title>
+  <title>{% block title %}KRYZON — Purple Cinema{% endblock %}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800&display=swap" rel="stylesheet">
@@ -1856,7 +1958,7 @@ def create_app():
     .nav-dropdown { position: relative; }
     .dropdown-menu {
       display: none; position: absolute; top: 100%; left: 0;
-      min-width: 230px; padding: 10px; margin-top: 10px;
+      min-width: 260px; padding: 10px; margin-top: 10px;
       background: var(--white); border: 1px solid var(--border);
       border-radius: 12px; box-shadow: 0 18px 50px rgba(49, 46, 129, .16);
       z-index: 100;
@@ -2027,12 +2129,13 @@ def create_app():
     .see-all { color: var(--primary); text-decoration: none; font-size: 12.5px; font-weight: 700; }
     .see-all:hover { color: var(--dark); text-decoration: underline; }
 
+    /* MOVIE CARD */
     .movie-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 22px 16px; }
     .movie-card { min-width: 0; }
     .poster-wrap {
       position: relative; aspect-ratio: 2 / 3; border-radius: 12px; overflow: hidden;
-      background: linear-gradient(160deg, var(--dark), var(--primary));
-      border: 1px solid rgba(124,58,237,.2);
+      background: var(--dark);
+      border: 1px solid rgba(124,58,237,.25);
       box-shadow: 0 8px 24px rgba(49, 46, 129, .14);
       transition: transform .2s, border-color .2s, box-shadow .2s;
     }
@@ -2043,20 +2146,36 @@ def create_app():
     }
     .poster-css {
       position: absolute; inset: 0; display: flex; flex-direction: column;
-      justify-content: flex-end; padding: 13px;
+      justify-content: space-between; padding: 13px;
       background:
-        radial-gradient(circle at 25% 20%, rgba(167,139,250,.45), transparent 48%),
-        radial-gradient(circle at 80% 75%, rgba(124,58,237,.55), transparent 52%),
-        linear-gradient(160deg, var(--primary) 0%, var(--dark) 78%);
+        radial-gradient(circle at 25% 20%, rgba(255,255,255,.22), transparent 48%),
+        radial-gradient(circle at 80% 75%, rgba(167,139,250,.45), transparent 52%),
+        linear-gradient(160deg, var(--p-bg1, #7C3AED) 0%, var(--p-bg2, #312E81) 80%);
       color: var(--white); font-family: Poppins, Inter, sans-serif;
     }
-    .poster-css strong { font-size: 13.5px; line-height: 1.16; text-shadow: 0 2px 6px rgba(0,0,0,.4); }
-    .poster-css span { font-size: 9px; color: #DDD6FE; text-transform: uppercase; letter-spacing: .5px; margin-top: 4px; }
-    .poster-css .poster-genre { font-size: 9px; color: #EDE9FE; margin-bottom: 5px; }
+    .poster-top { display: flex; justify-content: space-between; align-items: flex-start; }
+    .poster-genre-tag {
+      font-size: 8.5px; color: #EDE9FE; background: rgba(49,46,129,.65);
+      padding: 3px 7px; border-radius: 999px; text-transform: uppercase;
+      letter-spacing: .5px; border: 1px solid rgba(167,139,250,.4);
+    }
+    .poster-initials {
+      font-size: 44px; font-weight: 800; opacity: .24; line-height: 1;
+      align-self: center; margin-top: 12px;
+    }
+    .poster-bottom strong {
+      display: block; font-size: 13px; line-height: 1.2; color: #fff;
+      text-shadow: 0 2px 6px rgba(0,0,0,.5);
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .poster-bottom span {
+      display: block; font-size: 9.5px; color: #DDD6FE; margin-top: 4px;
+    }
     .poster-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
     .rating-badge {
       position: absolute; top: 8px; left: 8px; z-index: 4;
-      background: rgba(49, 46, 129, 0.9);
+      background: rgba(49, 46, 129, 0.92);
       color: var(--white); border: 1px solid rgba(167,139,250,.5);
       border-radius: 6px; padding: 3px 7px; font-size: 10.5px; font-weight: 700;
     }
@@ -2099,7 +2218,8 @@ def create_app():
     .btn-remove:hover { background: var(--primary); color: var(--white); border-color: var(--primary); }
     .table-fav { position: static; width: 28px; height: 28px; }
 
-    .genre-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 16px; }
+    /* GENRES */
+    .genre-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
     .genre-card {
       position: relative; padding: 22px; border-radius: 14px;
       text-decoration: none; color: var(--white); overflow: hidden;
@@ -2115,6 +2235,7 @@ def create_app():
     .genre-card .raw { font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; opacity: .8; }
     .genre-card .count { margin-top: 14px; font-size: 12px; font-weight: 800; opacity: .95; }
 
+    /* FILTER + TABLE */
     .filter-bar {
       display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
       margin: 16px 0 18px; padding: 14px 16px;
@@ -2154,7 +2275,7 @@ def create_app():
       border: 1px solid rgba(124,58,237,.25);
     }
     .mini-poster .poster-css { padding: 5px; }
-    .mini-poster .poster-css strong { font-size: 9px; }
+    .mini-poster .poster-css strong { font-size: 8.5px; }
     .mini-poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
     .table-title-cell a { color: var(--dark); font-weight: 700; text-decoration: none; }
     .table-title-cell a:hover { color: var(--primary); }
@@ -2188,6 +2309,7 @@ def create_app():
     .page-link.disabled { opacity: .35; pointer-events: none; }
     .page-ellipsis { color: var(--muted); padding: 8px 4px; font-size: 12px; }
 
+    /* DETAIL */
     .back-link { display: inline-flex; align-items: center; gap: 8px; color: var(--primary); text-decoration: none; font-size: 13px; font-weight: 600; margin: 6px 0 16px; }
     .back-link:hover { color: var(--dark); }
     .detail-header {
@@ -2201,7 +2323,7 @@ def create_app():
       box-shadow: 0 18px 42px rgba(49,46,129,.22);
     }
     .detail-poster .poster-css { padding: 18px; }
-    .detail-poster .poster-css strong { font-size: 19px; }
+    .detail-poster .poster-css strong { font-size: 18px; }
     .detail-poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
     .detail-info h1 { font-family: Poppins, Inter, sans-serif; font-size: clamp(26px, 3.8vw, 40px); line-height: 1.1; margin: 0 0 12px; color: var(--dark); letter-spacing: -0.8px; }
     .detail-meta-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; color: var(--muted); font-size: 13px; margin-bottom: 14px; font-weight: 500; }
@@ -2213,6 +2335,7 @@ def create_app():
     .detail-fav-btn:not(.active) { background: var(--bg); color: var(--dark); border-color: var(--light); }
     .sim-meta { color: var(--primary); font-size: 10.5px; margin-top: 5px; line-height: 1.4; font-weight: 600; }
 
+    /* AUTH / ACCOUNT */
     .auth-wrap { max-width: 460px; margin: 34px auto; }
     .auth-card {
       background: var(--white); border: 1px solid var(--border);
@@ -2290,7 +2413,7 @@ def create_app():
 <body>
   <header class="site-header">
     <div class="header-inner">
-      <a class="brand" href="/">Muvi<span class="brand-dot">.</span></a>
+      <a class="brand" href="/">KRYZON<span class="brand-dot">.</span></a>
       <nav class="main-nav">
         <a class="nav-link {% if request.url.path == '/' %}active{% endif %}" href="/">Trang chủ</a>
         <a class="nav-link {% if request.url.path.startswith('/movies') or request.url.path.startswith('/movie/') or request.url.path.startswith('/recommendations/') %}active{% endif %}" href="/movies">Danh sách phim</a>
@@ -2322,7 +2445,7 @@ def create_app():
     {% block content %}{% endblock %}
   </main>
   <footer class="site-footer">
-    <strong>Muvi · MovieMatch</strong> — Purple Cinema Theme · MovieLens Latest Small · FastAPI + PostgreSQL · item-item collaborative filtering
+    <strong>KRYZON · MovieMatch</strong> — Purple Cinema Theme · MovieLens Latest Small
   </footer>
   <script>
     (function () {
@@ -2378,21 +2501,26 @@ def create_app():
     MACROS_HTML = r"""{% macro movie_card(movie, fav_ids, show_remove=false) %}
 <article class="movie-card">
   <div class="poster-wrap">
-    <div class="poster-css">
-      <span class="poster-genre">{{ movie.genres_list[0] if movie.genres_list else 'MOVIE' }}</span>
-      <strong>{{ movie.clean_title }}</strong>
-      <span>{{ movie.year if movie.year else '' }}</span>
+    <div class="poster-css" style="--p-bg1: {{ movie.poster_bg1 }}; --p-bg2: {{ movie.poster_bg2 }};">
+      <div class="poster-top">
+        <span class="poster-genre-tag">{{ movie.primary_genre_vn }}</span>
+      </div>
+      <div class="poster-initials">{{ movie.poster_initials }}</div>
+      <div class="poster-bottom">
+        <strong>{{ movie.clean_title }}</strong>
+        <span>{{ movie.year if movie.year else 'N/A' }} · {{ movie.genres_vn[:2]|join(' / ') }}</span>
+      </div>
     </div>
     {% if movie.poster_url %}
-    <img class="poster-img" src="{{ movie.poster_url }}" alt="{{ movie.title }}" loading="lazy" onerror="this.remove()">
+    <img class="poster-img" src="{{ movie.poster_url }}" alt="{{ movie.title }} poster" loading="lazy" onerror="this.remove()">
     {% endif %}
-    <span class="rating-badge">★ {{ "%.1f"|format(movie.rating10 or 0) }}</span>
+    <span class="rating-badge">⭐ {{ "%.1f"|format(movie.rating10 or 0) }}</span>
     <button type="button" class="fav-btn {% if movie.movie_id in fav_ids %}active{% endif %}" data-fav-btn="{{ movie.movie_id }}" title="{% if movie.movie_id in fav_ids %}Đã yêu thích{% else %}Yêu thích{% endif %}">♥</button>
     <a class="poster-overlay" href="/movie/{{ movie.movie_id }}">Xem chi tiết</a>
   </div>
   <div class="movie-card-body">
     <a class="movie-title" href="/movie/{{ movie.movie_id }}" title="{{ movie.title }}">{{ movie.clean_title }}</a>
-    <div class="movie-meta">{{ movie.year or '—' }} • {{ movie.genres_list[:2]|join(' / ') or 'Chưa phân loại' }}</div>
+    <div class="movie-meta">{{ movie.year or 'N/A' }} • {{ movie.genres_vn[:2]|join(' / ') or 'Chưa phân loại' }}</div>
   </div>
   {% if show_remove %}
   <form method="post" action="/favorites/toggle/{{ movie.movie_id }}">
@@ -2406,7 +2534,7 @@ def create_app():
 
     HOME_HTML = r"""{% extends "base.html" %}
 {% from "macros.html" import movie_card %}
-{% block title %}Muvi — Trang chủ{% endblock %}
+{% block title %}KRYZON — Trang chủ{% endblock %}
 {% block content %}
 {% if slides %}
 <section class="hero-frame">
@@ -2482,7 +2610,7 @@ def create_app():
 
 <section class="section">
   <div class="section-head">
-    <h2 class="section-title">Khám phá theo <span>thể loại</span></h2>
+    <h2 class="section-title">Khám phá theo <span>10 thể loại</span></h2>
     <a class="see-all" href="/genres">Tất cả thể loại →</a>
   </div>
   <div class="genre-grid">
@@ -2499,12 +2627,12 @@ def create_app():
 """
 
     MOVIES_HTML = r"""{% extends "base.html" %}
-{% block title %}Danh sách phim — Muvi{% endblock %}
+{% block title %}Danh sách phim — KRYZON{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
     <h1 class="page-title">Danh sách <span>phim</span></h1>
-    <div class="page-sub">Hiển thị toàn bộ thông tin phim · {{ total }} kết quả</div>
+    <div class="page-sub">Hiển thị toàn bộ thông tin phim · {{ total }} kết quả (tổng 9.742 phim)</div>
   </div>
 </div>
 
@@ -2513,7 +2641,7 @@ def create_app():
   <select name="genre">
     <option value="">Tất cả thể loại</option>
     {% for g in genres %}
-    <option value="{{ g.name }}" {% if g.name == selected_genre %}selected{% endif %}>{{ g.vn }} ({{ g.count }})</option>
+    <option value="{{ g.slug }}" {% if g.slug == selected_genre %}selected{% endif %}>{{ g.vn }} ({{ g.count }})</option>
     {% endfor %}
   </select>
   <select name="sort">
@@ -2534,7 +2662,7 @@ def create_app():
     <thead>
       <tr>
         <th>Phim</th>
-        <th>Thể loại</th>
+        <th>Thể loại (10 nhóm)</th>
         <th>Điểm TB</th>
         <th>Lượt đánh giá</th>
         <th>Thời lượng</th>
@@ -2549,7 +2677,9 @@ def create_app():
         <td>
           <div class="table-title-cell">
             <div class="mini-poster">
-              <div class="poster-css"><strong>{{ m.poster_initials }}</strong></div>
+              <div class="poster-css" style="--p-bg1: {{ m.poster_bg1 }}; --p-bg2: {{ m.poster_bg2 }};">
+                <div class="poster-bottom"><strong>{{ m.poster_initials }}</strong></div>
+              </div>
               {% if m.poster_url %}<img src="{{ m.poster_url }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}
             </div>
             <div>
@@ -2559,13 +2689,14 @@ def create_app():
           </div>
         </td>
         <td>
-          {% for g in m.genres_list[:4] %}
-          <a class="genre-chip" href="/genres/{{ g|urlencode }}">{{ g }}</a>
+          {% for c in m.categories %}
+          <a class="genre-chip" href="/genres/{{ c.slug }}">{{ c.vn }}</a>
           {% endfor %}
+          <div class="table-sub">{{ m.genres_list[:4]|join(', ') }}</div>
         </td>
         <td>
           <strong style="color:var(--primary)">{{ "%.2f"|format(m.average_rating or 0) }}/5</strong>
-          <div class="table-sub">{{ "%.1f"|format(m.rating10 or 0) }}/10</div>
+          <div class="table-sub">⭐ {{ "%.1f"|format(m.rating10 or 0) }}/10</div>
         </td>
         <td>{{ m.rating_count or 0 }}</td>
         <td>{{ m.duration_label }}</td>
@@ -2618,7 +2749,7 @@ def create_app():
 
     SEARCH_HTML = r"""{% extends "base.html" %}
 {% from "macros.html" import movie_card %}
-{% block title %}Tìm kiếm — Muvi{% endblock %}
+{% block title %}Tìm kiếm — KRYZON{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
@@ -2669,12 +2800,12 @@ def create_app():
 """
 
     GENRES_HTML = r"""{% extends "base.html" %}
-{% block title %}Thể loại — Muvi{% endblock %}
+{% block title %}Thể loại — KRYZON{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
-    <h1 class="page-title">Sắp xếp theo <span>thể loại</span></h1>
-    <div class="page-sub">{{ genres|length }} thể loại từ bộ dữ liệu MovieLens</div>
+    <h1 class="page-title">Sắp xếp theo <span>10 thể loại</span></h1>
+    <div class="page-sub">Phân loại đầy đủ 9.742 phim theo 10 nhóm thể loại</div>
   </div>
 </div>
 <div class="genre-grid">
@@ -2697,7 +2828,7 @@ def create_app():
 <div class="page-head">
   <div>
     <h1 class="page-title">Thể loại: <span>{{ genre_vn }}</span></h1>
-    <div class="page-sub">{{ genre }} · {{ total }} phim</div>
+    <div class="page-sub">{{ genre_name }} · {{ total }} phim</div>
   </div>
 </div>
 <form class="filter-bar" method="get">
@@ -2735,7 +2866,7 @@ def create_app():
 
     FAVORITES_HTML = r"""{% extends "base.html" %}
 {% from "macros.html" import movie_card %}
-{% block title %}Yêu thích — Muvi{% endblock %}
+{% block title %}Yêu thích — KRYZON{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
@@ -2771,7 +2902,7 @@ def create_app():
 """
 
     LOGIN_HTML = r"""{% extends "base.html" %}
-{% block title %}Đăng nhập — Muvi{% endblock %}
+{% block title %}Đăng nhập — KRYZON{% endblock %}
 {% block content %}
 <div class="auth-wrap">
   <div class="auth-card">
@@ -2797,7 +2928,7 @@ def create_app():
 """
 
     REGISTER_HTML = r"""{% extends "base.html" %}
-{% block title %}Đăng ký — Muvi{% endblock %}
+{% block title %}Đăng ký — KRYZON{% endblock %}
 {% block content %}
 <div class="auth-wrap">
   <div class="auth-card">
@@ -2828,7 +2959,7 @@ def create_app():
 
     ACCOUNT_HTML = r"""{% extends "base.html" %}
 {% from "macros.html" import movie_card %}
-{% block title %}Tài khoản — Muvi{% endblock %}
+{% block title %}Tài khoản — KRYZON{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
@@ -2878,29 +3009,34 @@ def create_app():
 """
 
     DETAIL_HTML = r"""{% extends "base.html" %}
-{% block title %}{{ movie.clean_title }} — Muvi{% endblock %}
+{% block title %}{{ movie.clean_title }} — KRYZON{% endblock %}
 {% block content %}
 <a class="back-link" href="/movies">← Danh sách phim</a>
 <div class="detail-header">
   <div class="detail-poster">
-    <div class="poster-css">
-      <span class="poster-genre">{{ movie.genres_list[0] if movie.genres_list else 'MOVIE' }}</span>
-      <strong>{{ movie.clean_title }}</strong>
-      <span>{{ movie.year if movie.year else '' }}</span>
+    <div class="poster-css" style="--p-bg1: {{ movie.poster_bg1 }}; --p-bg2: {{ movie.poster_bg2 }};">
+      <div class="poster-top">
+        <span class="poster-genre-tag">{{ movie.primary_genre_vn }}</span>
+      </div>
+      <div class="poster-initials">{{ movie.poster_initials }}</div>
+      <div class="poster-bottom">
+        <strong>{{ movie.clean_title }}</strong>
+        <span>{{ movie.year if movie.year else 'N/A' }}</span>
+      </div>
     </div>
     {% if movie.poster_url %}<img src="{{ movie.poster_url }}" alt="{{ movie.title }}" onerror="this.remove()">{% endif %}
   </div>
   <div class="detail-info">
     <h1>{{ movie.clean_title }}</h1>
     <div class="detail-meta-row">
-      <span class="detail-rating">★ {{ "%.2f"|format(movie.average_rating or 0) }}/5 · {{ "%.1f"|format(movie.rating10 or 0) }}/10</span>
+      <span class="detail-rating">⭐ {{ "%.2f"|format(movie.average_rating or 0) }}/5 · {{ "%.1f"|format(movie.rating10 or 0) }}/10</span>
       <span>{{ movie.rating_count or 0 }} lượt đánh giá</span>
       <span>{{ movie.year or 'N/A' }}</span>
       <span>{{ movie.duration_label }}</span>
     </div>
     <div class="detail-tags">
-      {% for g in movie.genres_list %}
-      <a class="genre-chip" href="/genres/{{ g|urlencode }}">{{ g }}</a>
+      {% for c in movie.categories %}
+      <a class="genre-chip" href="/genres/{{ c.slug }}">{{ c.vn }}</a>
       {% endfor %}
       {% for t in movie.tags[:15] %}<span class="tag-chip">{{ t }}</span>{% endfor %}
     </div>
@@ -2933,21 +3069,26 @@ def create_app():
     {% for item in recommendations %}
     <article class="movie-card">
       <div class="poster-wrap">
-        <div class="poster-css">
-          <span class="poster-genre">#{{ item.rank }} · {{ item.genres_list[0] if item.genres_list else 'MOVIE' }}</span>
-          <strong>{{ item.clean_title }}</strong>
-          <span>{{ item.year if item.year else '' }}</span>
+        <div class="poster-css" style="--p-bg1: {{ item.poster_bg1 }}; --p-bg2: {{ item.poster_bg2 }};">
+          <div class="poster-top">
+            <span class="poster-genre-tag">#{{ item.rank }} · {{ item.primary_genre_vn }}</span>
+          </div>
+          <div class="poster-initials">{{ item.poster_initials }}</div>
+          <div class="poster-bottom">
+            <strong>{{ item.clean_title }}</strong>
+            <span>{{ item.year if item.year else 'N/A' }} · {{ item.genres_vn[:2]|join(' / ') }}</span>
+          </div>
         </div>
         {% if item.poster_url %}
         <img class="poster-img" src="{{ item.poster_url }}" alt="{{ item.title }}" loading="lazy" onerror="this.remove()">
         {% endif %}
-        <span class="rating-badge">★ {{ "%.1f"|format(item.rating10 or 0) }}</span>
+        <span class="rating-badge">⭐ {{ "%.1f"|format(item.rating10 or 0) }}</span>
         <button type="button" class="fav-btn {% if item.movie_id in fav_ids %}active{% endif %}" data-fav-btn="{{ item.movie_id }}" title="Yêu thích">♥</button>
         <a class="poster-overlay" href="/movie/{{ item.movie_id }}">Xem chi tiết</a>
       </div>
       <div class="movie-card-body">
         <a class="movie-title" href="/movie/{{ item.movie_id }}" title="{{ item.title }}">{{ item.clean_title }}</a>
-        <div class="movie-meta">{{ item.year or '—' }} • {{ item.genres_list[:2]|join(' / ') or 'Chưa phân loại' }}</div>
+        <div class="movie-meta">{{ item.year or 'N/A' }} • {{ item.genres_vn[:2]|join(' / ') }}</div>
         <div class="sim-meta">Tương đồng {{ "%.3f"|format(item.similarity or 0) }} · {{ item.common_raters or 0 }} người chấm chung</div>
       </div>
     </article>
@@ -2964,7 +3105,7 @@ def create_app():
 """
 
     NOT_FOUND_HTML = r"""{% extends "base.html" %}
-{% block title %}Không tìm thấy — Muvi{% endblock %}
+{% block title %}Không tìm thấy — KRYZON{% endblock %}
 {% block content %}
 <div class="empty-box" style="margin-top:40px">
   <h2>Không tìm thấy phim</h2>
@@ -2996,7 +3137,7 @@ def create_app():
     def render_page(request: Request, db, template_name: str, **ctx):
         user = get_current_user(request, db)
         fav_ids = get_favorite_ids(db, user) if user else set()
-        nav_genres = get_genres_cached(db)[:10]
+        nav_genres = get_categories_cached(db)
         header_q = (
             request.query_params.get("q", "")
             if request.url.path.startswith("/search") else ""
@@ -3031,7 +3172,7 @@ def create_app():
                 "title_main": main_title,
                 "title_accent": accent_title,
                 "description": m["synopsis"],
-                "rating10": f"{m['rating10']:.1f}" if m["average_rating"] > 0 else "N/A",
+                "rating10": f"{m['rating10']:.1f}" if m["average_rating"] > 0 else "0.0",
                 "duration": m["duration_label"],
                 "year": m["year"] if m["year"] else "N/A",
                 "poster_url": m["poster_url"],
@@ -3040,9 +3181,9 @@ def create_app():
         return slides
 
     app = FastAPI(
-        title="MovieMatch — Purple Cinema",
-        description="MovieLens item-item collaborative filtering · FastAPI + PostgreSQL",
-        version="2.1.0",
+        title="KRYZON — MovieMatch",
+        description="MovieLens item-item collaborative filtering · Purple Cinema",
+        version="3.0.0",
     )
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -3050,7 +3191,7 @@ def create_app():
         slides = build_home_slides(db)
         hot_movies, _ = list_movies_service(db, "", "", "count_desc", 1, 12)
         new_movies, _ = list_movies_service(db, "", "", "year_desc", 1, 12)
-        genres = get_genres_cached(db)[:8]
+        genres = get_categories_cached(db)
         return HTMLResponse(render_page(
             request, db, "home.html",
             slides=slides, hot_movies=hot_movies,
@@ -3074,7 +3215,7 @@ def create_app():
             movies=items, total=total, page=page, total_pages=total_pages,
             page_items=pagination_pages(page, total_pages),
             q=q, selected_genre=genre, sort=sort,
-            genres=get_genres_cached(db),
+            genres=get_categories_cached(db),
         ))
 
     @app.get("/search", response_class=HTMLResponse, include_in_schema=False)
@@ -3106,27 +3247,30 @@ def create_app():
     @app.get("/genres", response_class=HTMLResponse, include_in_schema=False)
     def genres_page(request: Request, db=Depends(get_db)):
         return HTMLResponse(render_page(
-            request, db, "genres.html", genres=get_genres_cached(db)
+            request, db, "genres.html", genres=get_categories_cached(db)
         ))
 
-    @app.get("/genres/{genre:path}", response_class=HTMLResponse, include_in_schema=False)
+    @app.get("/genres/{genre_slug:path}", response_class=HTMLResponse, include_in_schema=False)
     def genre_detail_page(
         request: Request,
-        genre: str,
+        genre_slug: str,
         sort: str = "count_desc",
         page: int = Query(1, ge=1),
         db=Depends(get_db),
     ):
+        cat = CATEGORY_BY_SLUG.get(genre_slug)
+        cat_vn = cat["vn"] if cat else genre_slug
+        cat_name = cat["name"] if cat else genre_slug
         page_size = 24
-        items, total = list_movies_service(db, "", genre, sort, page, page_size)
+        items, total = list_movies_service(db, "", genre_slug, sort, page, page_size)
         total_pages = max(1, math.ceil(total / page_size))
         return HTMLResponse(render_page(
             request, db, "genre_detail.html",
             movies=items, total=total, page=page,
             total_pages=total_pages,
             page_items=pagination_pages(page, total_pages),
-            genre=genre, genre_vn=GENRE_VN.get(genre, genre),
-            sort=sort, genres=get_genres_cached(db),
+            genre=genre_slug, genre_name=cat_name, genre_vn=cat_vn,
+            sort=sort, genres=get_categories_cached(db),
         ))
 
     @app.get("/favorites", response_class=HTMLResponse, include_in_schema=False)
@@ -3387,7 +3531,7 @@ def create_app():
 
     @app.get("/api/genres", tags=["Movies"])
     def api_genres(db=Depends(get_db)):
-        return {"genres": get_genres_cached(db)}
+        return {"genres": get_categories_cached(db)}
 
     @app.get("/api/favorites", tags=["Favorites"])
     def api_favorites(request: Request, db=Depends(get_db)):
@@ -3478,9 +3622,9 @@ def main() -> None:
     elif cmd == "serve":
         import uvicorn
         asgi_app = app if app is not None else create_app()
-        print("Muvi / MovieMatch running at http://localhost:8000")
-        print("API docs at               http://localhost:8000/docs")
-        print(f"Database URL:             {DATABASE_URL}")
+        print("KRYZON / MovieMatch running at http://localhost:8000")
+        print("API docs at                  http://localhost:8000/docs")
+        print(f"Database URL:                {DATABASE_URL}")
         uvicorn.run(asgi_app, host="0.0.0.0", port=8000)
     else:
         print(__doc__)
