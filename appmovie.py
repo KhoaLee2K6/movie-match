@@ -1,19 +1,9 @@
 """
-MovieMatch — Muvi-style UI (single-file complete application).
+MovieMatch — Purple Cinema UI (single-file complete application).
 
-Commands:
-    python moviematch.py build    # build data CSVs from MovieLens
-    python moviematch.py load     # load CSVs into PostgreSQL
-    python moviematch.py setup    # build + load
-    python moviematch.py serve    # start web server (default)
-    python moviematch.py help     # setup instructions
-
-Environment variables:
-    DATABASE_URL   PostgreSQL connection string
-    SESSION_SECRET optional HMAC secret for login cookie
-
-Data layout:
-    data/ml-latest-small/{movies.csv, ratings.csv, links.csv, tags.csv}
+Reads 4 MovieLens source CSVs (movies/ratings/links/tags).
+If *_ready.csv exists → uses them (fast path).
+If not → loads source CSVs and computes similarities on-the-fly in pure Python.
 """
 
 from __future__ import annotations
@@ -29,7 +19,6 @@ import re
 import secrets
 import sys
 import threading
-import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -189,6 +178,7 @@ GENRE_VN = {
 }
 
 RUNTIME = {
+    "db_connected": False,
     "db_ready": False,
     "db_similarities_ready": False,
     "store": None,
@@ -198,7 +188,7 @@ RUNTIME = {
 USER_STORE_FILE = DATA_DIR / "user_store.json"
 _user_file_lock = threading.Lock()
 SESSION_SECRET = os.getenv(
-    "SESSION_SECRET", "moviematch-muvi-dev-secret-change-me"
+    "SESSION_SECRET", "moviematch-purple-cinema-secret"
 ).encode("utf-8")
 
 
@@ -225,7 +215,7 @@ DATABASE_URL = resolve_database_url()
 
 
 # ============================================================================
-# SMALL UTILITIES
+# HELPERS
 # ============================================================================
 
 def parse_year(title: str) -> int:
@@ -244,7 +234,6 @@ def clean_title(title: str) -> str:
         if t.endswith(suffix):
             t = prefix + t[: -len(suffix)].strip()
             break
-    t = t.replace(" - Part I", "")
     return t
 
 
@@ -269,7 +258,7 @@ def format_duration(minutes: int) -> str:
     return f"{h}H {m:02d}M" if h else f"{m}M"
 
 
-def get_runtime_minutes(movie_id: int, title: str = "") -> int:
+def get_runtime_minutes(movie_id: int) -> int:
     if int(movie_id) in RUNTIME_BY_ID:
         return RUNTIME_BY_ID[int(movie_id)]
     return 95 + (int(movie_id) * 7) % 55
@@ -293,7 +282,7 @@ def decorate_movie(d: dict) -> dict:
     backdrop_path = BACKDROP_PATHS.get(mid)
     d["poster_url"] = f"{TMDB_W500}{poster_path}" if poster_path else None
     d["backdrop_url"] = f"{TMDB_ORIG}{backdrop_path}" if backdrop_path else None
-    d["duration_minutes"] = get_runtime_minutes(mid, title)
+    d["duration_minutes"] = get_runtime_minutes(mid)
     d["duration_label"] = format_duration(d["duration_minutes"])
     d["synopsis"] = SYNOPSIS_BY_ID.get(mid) or (
         f"{d['clean_title']} ({d['year'] or 'N/A'}) là phim "
@@ -369,7 +358,7 @@ def parse_session_token(token: str) -> dict | None:
 
 
 # ============================================================================
-# FILE USER STORE (fallback when PostgreSQL has no data / unavailable)
+# FILE USER STORE
 # ============================================================================
 
 def _read_user_store_unlocked() -> dict:
@@ -437,7 +426,7 @@ def file_get_user_by_id(user_id: int) -> dict | None:
 def file_change_password(user_id: int, new_hash: str) -> bool:
     with _user_file_lock:
         data = _read_user_store_unlocked()
-        for key, u in data["users"].items():
+        for u in data["users"].values():
             if int(u.get("user_id", -1)) == int(user_id):
                 u["password_hash"] = new_hash
                 _write_user_store_unlocked(data)
@@ -800,6 +789,7 @@ def print_setup_help() -> None:
     is_windows = os.name == "nt"
     shell = os.environ.get("COMSPEC", "")
     is_powershell = is_windows and "powershell" in shell.lower()
+
     print("MovieMatch — setup guide for your OS")
     print("=" * 70)
     if is_windows:
@@ -815,6 +805,7 @@ def print_setup_help() -> None:
         print("Detected: Linux / macOS\n")
         print("  createdb moviematch")
         print(f"  export DATABASE_URL='{DEFAULT_DATABASE_URL}'")
+
     print("  python moviematch.py build")
     print("  python moviematch.py load")
     print("  python moviematch.py serve")
@@ -828,13 +819,14 @@ def print_setup_help() -> None:
 
 
 # ============================================================================
-# FALLBACK STORE + LAZY PURE-PYTHON SIMILARITY
+# LAZY PURE-PYTHON SIMILARITY
 # ============================================================================
 
 def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list[dict]:
     movie_id = int(movie_id)
-    if movie_id in store["similarities"]:
-        return store["similarities"][movie_id][:limit]
+    cached = store["similarities"].get(movie_id)
+    if cached is not None and cached:
+        return cached[:limit]
 
     rd = store.get("rating_data")
     if not rd:
@@ -896,7 +888,7 @@ def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list[
 
 
 def _prepare_movie_metadata(movies_by_id: dict[int, dict]) -> None:
-    for mid, m in movies_by_id.items():
+    for m in movies_by_id.values():
         title = m.get("title") or ""
         m["_title_lower"] = title.lower()
         m["_year"] = parse_year(title)
@@ -972,6 +964,10 @@ def _load_ratings_data_into_store(store: dict) -> None:
         f"{len(user_centered):,} users, {len(valid_movies):,} valid movies."
     )
 
+
+# ============================================================================
+# FALLBACK STORE — reads ready CSVs, source CSVs, or demo data
+# ============================================================================
 
 def build_fallback_store() -> dict:
     movies_by_id: dict[int, dict] = {}
@@ -1121,8 +1117,7 @@ def build_fallback_store() -> dict:
         "rating_data": None,
     }
 
-    # Ratings stats + lazy similarity structures
-    if RATINGS_SOURCE.exists():
+    if RATINGS_SOURCE.exists() and movies_by_id:
         _load_ratings_data_into_store(store)
     elif not movies_by_id:
         print("[MovieMatch] WARN: no CSV data found; using built-in demo set.")
@@ -1193,9 +1188,7 @@ def build_fallback_store() -> dict:
 
 def create_app():
     from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
-    from fastapi.responses import (
-        HTMLResponse, JSONResponse, RedirectResponse,
-    )
+    from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
     from jinja2 import DictLoader, Environment
     from sqlalchemy import bindparam, create_engine, text
     from sqlalchemy.exc import IntegrityError
@@ -1217,7 +1210,6 @@ def create_app():
         expire_on_commit=False,
     )
 
-    # Schema init + DB readiness probe
     try:
         with engine.begin() as conn:
             for statement in SCHEMA_SQL.split(";"):
@@ -1226,6 +1218,7 @@ def create_app():
                     conn.execute(text(statement))
         with engine.connect() as conn:
             cnt = conn.execute(text("SELECT COUNT(*) FROM movies")).scalar()
+            RUNTIME["db_connected"] = True
             RUNTIME["db_ready"] = bool(cnt and int(cnt) > 0)
             scnt = conn.execute(
                 text("SELECT COUNT(*) FROM movie_similarities")
@@ -1234,6 +1227,7 @@ def create_app():
     except Exception as exc:
         print(f"[MovieMatch] WARN: DB/schema init failed: {exc}")
         print("[MovieMatch] HINT: check DATABASE_URL env variable.")
+        RUNTIME["db_connected"] = False
         RUNTIME["db_ready"] = False
         RUNTIME["db_similarities_ready"] = False
 
@@ -1279,7 +1273,7 @@ def create_app():
         return out
 
     # ------------------------------------------------------------------
-    # GENRES CACHE
+    # GENRES
     # ------------------------------------------------------------------
     def build_genre_list(counts: dict[str, int]) -> list[dict]:
         items = []
@@ -1383,7 +1377,7 @@ def create_app():
         return out
 
     # ------------------------------------------------------------------
-    # DATA SERVICES (DB first, fallback when needed)
+    # DATA SERVICES
     # ------------------------------------------------------------------
     def fallback_list_movies(
         q: str, genre: str, sort: str, page: int, page_size: int
@@ -1428,7 +1422,7 @@ def create_app():
             filtered.sort(
                 key=lambda m: m.get("_title_lower") or "", reverse=True
             )
-        else:  # count_desc
+        else:
             filtered.sort(
                 key=lambda m: (
                     int(m.get("rating_count") or 0),
@@ -1552,28 +1546,27 @@ def create_app():
                 rows = db.execute(
                     stmt, {"id": movie_id, "limit": limit}
                 ).mappings().all()
-                if not rows:
-                    return []
-                ids = [int(r["movie_id"]) for r in rows]
-                tags_map = fetch_tags_db(db, ids)
-                out = []
-                for r in rows:
-                    mid = int(r["movie_id"])
-                    d = {
-                        "movie_id": mid,
-                        "title": r["title"] or "",
-                        "genres": r["genres"] or "",
-                        "average_rating": r["average_rating"] or 0,
-                        "rating_count": r["rating_count"] or 0,
-                        "imdb_id": r["imdb_id"],
-                        "tmdb_id": r["tmdb_id"],
-                        "tags": tags_map.get(mid, []),
-                        "similarity": r["similarity"],
-                        "common_raters": r["common_raters"],
-                        "rank": r["rank"],
-                    }
-                    out.append(decorate_movie(d))
-                return out
+                if rows:
+                    ids = [int(r["movie_id"]) for r in rows]
+                    tags_map = fetch_tags_db(db, ids)
+                    out = []
+                    for r in rows:
+                        mid = int(r["movie_id"])
+                        d = {
+                            "movie_id": mid,
+                            "title": r["title"] or "",
+                            "genres": r["genres"] or "",
+                            "average_rating": r["average_rating"] or 0,
+                            "rating_count": r["rating_count"] or 0,
+                            "imdb_id": r["imdb_id"],
+                            "tmdb_id": r["tmdb_id"],
+                            "tags": tags_map.get(mid, []),
+                            "similarity": r["similarity"],
+                            "common_raters": r["common_raters"],
+                            "rank": r["rank"],
+                        }
+                        out.append(decorate_movie(d))
+                    return out
             except Exception as exc:
                 print(f"[MovieMatch] WARN: DB similar failed, fallback: {exc}")
         return fallback_get_similar(movie_id, limit)
@@ -1603,7 +1596,7 @@ def create_app():
         return out
 
     # ------------------------------------------------------------------
-    # AUTH + FAVORITES SERVICES
+    # AUTH + FAVORITES
     # ------------------------------------------------------------------
     def get_current_user(request: Request, db) -> dict | None:
         token = request.cookies.get("mm_session")
@@ -1678,9 +1671,7 @@ def create_app():
         if RUNTIME["db_ready"]:
             try:
                 exists = db.execute(
-                    text(
-                        "SELECT 1 FROM app_users WHERE LOWER(username) = LOWER(:u)"
-                    ),
+                    text("SELECT 1 FROM app_users WHERE LOWER(username) = LOWER(:u)"),
                     {"u": uname},
                 ).first()
                 if exists:
@@ -1715,9 +1706,7 @@ def create_app():
             "source": "file",
         }, None
 
-    def change_password_service(
-        db, user: dict, current_pw: str, new_pw: str
-    ) -> str | None:
+    def change_password_service(db, user: dict, current_pw: str, new_pw: str) -> str | None:
         if user.get("source") == "db":
             try:
                 row = db.execute(
@@ -1727,9 +1716,7 @@ def create_app():
                 if not row or not verify_password(current_pw, row["password_hash"]):
                     return "Mật khẩu hiện tại không đúng."
                 db.execute(
-                    text(
-                        "UPDATE app_users SET password_hash = :p WHERE user_id = :u"
-                    ),
+                    text("UPDATE app_users SET password_hash = :p WHERE user_id = :u"),
                     {"p": hash_password(new_pw), "u": user["user_id"]},
                 )
                 db.commit()
@@ -1837,49 +1824,46 @@ def create_app():
         )
 
     # ------------------------------------------------------------------
-    # TEMPLATES
+    # TEMPLATES (Purple Cinema Palette)
     # ------------------------------------------------------------------
     BASE_HTML = r"""<!doctype html>
 <html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Muvi — MovieMatch{% endblock %}</title>
+  <title>{% block title %}Muvi — Purple Cinema{% endblock %}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800;900&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #07040e;
-      --surface: #120a1f;
-      --text: #f5f3ff;
-      --muted: #a79fbd;
-      --accent: #ff2e55;
-      --accent-dark: #d81b43;
-      --gold: #ffb800;
-      --border: rgba(255,255,255,0.09);
+      --white: #FFFFFF;
+      --bg: #F5F3FF;
+      --primary: #7C3AED;
+      --light: #A78BFA;
+      --dark: #312E81;
+      --muted: #5B568A;
+      --border: rgba(49, 46, 129, 0.13);
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
     body {
       margin: 0;
       font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
-      color: var(--text);
-      background-color: var(--bg);
-      background-image:
-        radial-gradient(circle at 12% 10%, rgba(91,75,219,0.16), transparent 38%),
-        radial-gradient(circle at 88% 4%, rgba(255,46,85,0.10), transparent 34%),
-        repeating-linear-gradient(115deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 32px),
-        repeating-linear-gradient(25deg, rgba(255,255,255,0.012) 0 1px, transparent 1px 32px);
-      background-attachment: fixed;
+      color: var(--dark);
+      background: var(--bg);
       min-height: 100vh;
+      display: flex;
+      flex-direction: column;
     }
     a { color: inherit; }
+
+    /* HEADER */
     .site-header {
       position: sticky; top: 0; z-index: 60;
-      background: rgba(7,4,14,0.92);
-      backdrop-filter: blur(14px);
-      border-bottom: 1px solid rgba(255,255,255,0.06);
+      background: var(--white);
+      border-bottom: 1px solid var(--border);
+      box-shadow: 0 4px 20px rgba(49, 46, 129, 0.06);
     }
     .header-inner {
       max-width: 1320px; margin: 0 auto; padding: 16px 28px;
@@ -1888,442 +1872,456 @@ def create_app():
     }
     .brand {
       font-family: Poppins, Inter, sans-serif;
-      font-size: 27px; font-weight: 800; letter-spacing: -0.8px;
-      text-decoration: none; color: #fff; display: inline-flex; align-items: center;
-      gap: 4px; flex-shrink: 0;
+      font-size: 26px; font-weight: 800; letter-spacing: -0.8px;
+      text-decoration: none; color: var(--dark);
+      display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
     }
-    .brand-dot { color: var(--accent); }
-    .main-nav { display: flex; align-items: center; gap: 26px; }
+    .brand-dot { color: var(--primary); }
+    .main-nav { display: flex; align-items: center; gap: 24px; }
     .nav-link {
-      color: #cfc9dd; text-decoration: none; font-size: 13.5px; font-weight: 600;
-      transition: color .18s; white-space: nowrap;
+      color: var(--dark); text-decoration: none; font-size: 13.5px; font-weight: 600;
+      transition: color .18s; white-space: nowrap; opacity: .85;
     }
-    .nav-link:hover { color: #fff; }
-    .nav-link.active { color: var(--accent); }
+    .nav-link:hover { color: var(--primary); opacity: 1; }
+    .nav-link.active { color: var(--primary); opacity: 1; font-weight: 700; }
     .nav-dropdown { position: relative; }
     .dropdown-menu {
       display: none; position: absolute; top: 100%; left: 0;
-      min-width: 220px; padding: 10px; margin-top: 10px;
-      background: #120a1f; border: 1px solid var(--border);
-      border-radius: 10px; box-shadow: 0 22px 60px rgba(0,0,0,.55);
+      min-width: 230px; padding: 10px; margin-top: 10px;
+      background: var(--white); border: 1px solid var(--border);
+      border-radius: 12px; box-shadow: 0 18px 50px rgba(49, 46, 129, .16);
       z-index: 100;
     }
     .nav-dropdown:hover .dropdown-menu { display: block; }
     .dropdown-menu a {
       display: flex; justify-content: space-between; gap: 14px;
-      padding: 8px 10px; border-radius: 6px;
-      color: #d9d2ea; text-decoration: none; font-size: 12.5px;
+      padding: 8px 10px; border-radius: 8px;
+      color: var(--dark); text-decoration: none; font-size: 12.5px; font-weight: 500;
     }
-    .dropdown-menu a:hover { background: rgba(255,46,85,.12); color: #fff; }
-    .dropdown-menu small { color: #8f87a3; }
-    .header-actions { display: flex; align-items: center; gap: 14px; }
+    .dropdown-menu a:hover { background: var(--bg); color: var(--primary); }
+    .dropdown-menu small { color: var(--primary); font-weight: 700; }
+
+    .header-actions { display: flex; align-items: center; gap: 12px; }
     .header-search { display: flex; align-items: center; }
     .header-search input {
-      width: 155px; padding: 9px 10px; font-size: 12px;
-      color: #fff; background: rgba(255,255,255,0.06);
-      border: 1px solid rgba(255,255,255,0.12); border-right: 0;
-      border-radius: 5px 0 0 5px; outline: none;
+      width: 160px; padding: 9px 11px; font-size: 12px;
+      color: var(--dark); background: var(--bg);
+      border: 1px solid var(--border); border-right: 0;
+      border-radius: 8px 0 0 8px; outline: none; font-family: inherit;
     }
-    .header-search input:focus { border-color: var(--accent); }
+    .header-search input:focus { border-color: var(--primary); background: var(--white); }
     .header-search button {
-      padding: 9px 10px; border: 1px solid rgba(255,255,255,0.12);
-      border-radius: 0 5px 5px 0; background: rgba(255,255,255,0.06);
-      color: #fff; cursor: pointer;
+      padding: 9px 11px; border: 1px solid var(--border);
+      border-radius: 0 8px 8px 0; background: var(--bg);
+      color: var(--primary); cursor: pointer; font-weight: 700;
     }
+    .header-search button:hover { background: var(--primary); color: var(--white); }
+
     .btn-getstarted {
       display: inline-flex; align-items: center; justify-content: center;
-      padding: 11px 22px; border-radius: 4px;
-      background: var(--accent); color: #fff; text-decoration: none;
-      font-size: 11.5px; font-weight: 800; letter-spacing: .7px;
-      box-shadow: 0 8px 26px rgba(255,46,85,.28);
+      padding: 10px 20px; border-radius: 8px;
+      background: var(--primary); color: var(--white); text-decoration: none;
+      font-size: 11.5px; font-weight: 800; letter-spacing: .6px;
+      box-shadow: 0 6px 18px rgba(124, 58, 237, .25);
       transition: background .18s, transform .18s;
       white-space: nowrap;
     }
-    .btn-getstarted:hover { background: var(--accent-dark); transform: translateY(-1px); }
+    .btn-getstarted:hover { background: var(--dark); transform: translateY(-1px); }
     .user-chip {
       display: inline-flex; align-items: center; gap: 8px;
       padding: 8px 13px; border-radius: 999px;
-      background: rgba(255,255,255,0.08); color: #fff;
+      background: var(--bg); color: var(--dark);
       text-decoration: none; font-size: 12.5px; font-weight: 600;
-      border: 1px solid rgba(255,255,255,0.1); white-space: nowrap;
+      border: 1px solid var(--border); white-space: nowrap;
     }
-    .user-chip:hover { border-color: rgba(255,46,85,.5); }
+    .user-chip:hover { border-color: var(--primary); color: var(--primary); }
     .fav-badge {
       display: inline-grid; place-items: center;
       min-width: 20px; height: 20px; padding: 0 5px;
-      border-radius: 999px; background: var(--accent);
-      color: #fff; font-size: 11px; font-weight: 800;
+      border-radius: 999px; background: var(--primary);
+      color: var(--white); font-size: 11px; font-weight: 800;
     }
-    .page-wrap { width: min(1320px, calc(100% - 40px)); margin: 0 auto; padding: 26px 0 40px; }
+
+    .page-wrap { width: min(1320px, calc(100% - 40px)); margin: 0 auto; padding: 26px 0 44px; flex: 1; }
     .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; margin: 8px 0 20px; }
-    .page-title { font-family: Poppins, Inter, sans-serif; font-size: clamp(26px, 3vw, 34px); margin: 0; letter-spacing: -0.5px; }
+    .page-title { font-family: Poppins, Inter, sans-serif; font-size: clamp(26px, 3vw, 34px); margin: 0; color: var(--dark); letter-spacing: -0.5px; }
+    .page-title span { color: var(--primary); }
     .page-sub { color: var(--muted); font-size: 13px; margin-top: 6px; }
 
     /* HERO */
     .hero-frame {
-      position: relative; border-radius: 8px; overflow: hidden;
-      background: #05030a; border: 1px solid rgba(255,255,255,0.06);
-      box-shadow: 0 34px 90px rgba(0,0,0,.62);
+      position: relative; border-radius: 20px; overflow: hidden;
+      background: var(--dark);
+      box-shadow: 0 24px 60px rgba(49, 46, 129, .24);
+      border: 1px solid rgba(167, 139, 250, .35);
     }
-    .hero-slides { position: relative; min-height: 600px; }
+    .hero-slides { position: relative; min-height: 540px; }
     .hero-slide {
       position: absolute; inset: 0; opacity: 0; visibility: hidden;
       transition: opacity .65s ease;
       display: grid; grid-template-columns: 1.15fr .85fr;
-      align-items: center; padding: 54px 64px;
-      background-color: #05030a;
+      align-items: center; padding: 48px 58px;
+      background-color: var(--dark);
       background-image:
-        linear-gradient(90deg, rgba(5,3,10,.98) 0%, rgba(5,3,10,.9) 42%, rgba(5,3,10,.38) 74%, rgba(5,3,10,.9) 100%),
-        var(--hero-bg, radial-gradient(circle at 70% 50%, #2a1446 0%, #0b0614 55%, #05030a 100%));
+        linear-gradient(90deg, rgba(49,46,129,.97) 0%, rgba(49,46,129,.88) 45%, rgba(124,58,237,.45) 80%, rgba(49,46,129,.92) 100%),
+        var(--hero-bg, radial-gradient(circle at 70% 50%, #7C3AED 0%, #312E81 65%, #1f1c58 100%));
       background-size: cover; background-position: center;
     }
-    .hero-slide::before {
-      content: ""; position: absolute; inset: 0; pointer-events: none;
-      background-image:
-        radial-gradient(1px 1px at 12% 22%, rgba(255,255,255,.55), transparent),
-        radial-gradient(1px 1px at 28% 66%, rgba(255,255,255,.4), transparent),
-        radial-gradient(1.4px 1.4px at 55% 18%, rgba(255,255,255,.5), transparent),
-        radial-gradient(1px 1px at 78% 42%, rgba(255,255,255,.35), transparent),
-        radial-gradient(1px 1px at 90% 80%, rgba(255,255,255,.35), transparent);
-      opacity: .55;
-    }
     .hero-slide.active { opacity: 1; visibility: visible; z-index: 2; }
-    .hero-content { position: relative; z-index: 3; max-width: 590px; }
+    .hero-content { position: relative; z-index: 3; max-width: 580px; }
+    .hero-badge {
+      display: inline-block; padding: 5px 12px; border-radius: 999px;
+      background: rgba(167, 139, 250, .25); color: #E9E3FF;
+      font-size: 11px; font-weight: 700; letter-spacing: .8px;
+      margin-bottom: 14px; border: 1px solid rgba(167, 139, 250, .45);
+    }
     .hero-title {
       font-family: Poppins, Inter, sans-serif;
-      font-size: clamp(40px, 5vw, 66px); line-height: 1.04;
-      font-weight: 800; letter-spacing: -1.5px; margin: 0 0 20px; color: #fff;
+      font-size: clamp(36px, 4.8vw, 60px); line-height: 1.04;
+      font-weight: 800; letter-spacing: -1.2px; margin: 0 0 18px; color: var(--white);
     }
-    .hero-title span { color: var(--accent); }
+    .hero-title span { color: #C4B5FD; }
     .hero-desc {
-      color: #d8d4e6; font-size: 14.5px; line-height: 1.68;
-      margin: 0 0 24px; max-width: 530px;
+      color: #E3DEFF; font-size: 14px; line-height: 1.68;
+      margin: 0 0 22px; max-width: 520px;
     }
-    .hero-stats { display: flex; flex-wrap: wrap; gap: 20px; margin-bottom: 28px; font-size: 13px; color: #f0ecfa; }
-    .stat { display: inline-flex; align-items: center; gap: 8px; }
-    .stat svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; }
-    .hero-buttons { display: flex; gap: 14px; flex-wrap: wrap; }
+    .hero-stats { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 26px; font-size: 12.5px; color: #F5F3FF; font-weight: 500; }
+    .stat { display: inline-flex; align-items: center; gap: 7px; }
+    .stat svg { width: 15px; height: 15px; color: #A78BFA; flex-shrink: 0; }
+    .hero-buttons { display: flex; gap: 12px; flex-wrap: wrap; }
     .btn-primary {
       display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-      background: var(--accent); color: #fff; text-decoration: none;
-      padding: 13px 26px; border-radius: 4px; border: 0;
-      font-family: inherit; font-size: 12px; font-weight: 800; letter-spacing: .6px;
-      cursor: pointer; box-shadow: 0 10px 28px rgba(255,46,85,.34);
+      background: var(--primary); color: var(--white); text-decoration: none;
+      padding: 12px 24px; border-radius: 8px; border: 0;
+      font-family: inherit; font-size: 11.5px; font-weight: 800; letter-spacing: .6px;
+      cursor: pointer; box-shadow: 0 8px 22px rgba(124, 58, 237, .38);
       transition: background .18s, transform .18s;
     }
-    .btn-primary:hover { background: var(--accent-dark); transform: translateY(-1px); }
+    .btn-primary:hover { background: var(--dark); transform: translateY(-1px); }
     .btn-outline {
       display: inline-flex; align-items: center; justify-content: center;
-      border: 1px solid rgba(255,255,255,.55); color: #fff;
+      border: 1.5px solid var(--white); color: var(--white);
       background: transparent; text-decoration: none;
-      padding: 13px 24px; border-radius: 4px;
-      font-size: 12px; font-weight: 800; letter-spacing: .5px;
-      cursor: pointer; transition: background .18s;
+      padding: 11px 22px; border-radius: 8px;
+      font-size: 11.5px; font-weight: 800; letter-spacing: .5px;
+      cursor: pointer; transition: background .18s, color .18s;
     }
-    .btn-outline:hover { background: rgba(255,255,255,.1); }
-    .btn-primary.small, .btn-outline.small { padding: 10px 16px; font-size: 11.5px; }
+    .btn-outline:hover { background: var(--white); color: var(--dark); }
+    .btn-primary.small, .btn-outline.small { padding: 9px 15px; font-size: 11px; }
+
     .hero-art {
       position: relative; z-index: 2; height: 100%;
       display: flex; align-items: center; justify-content: center;
     }
     .hero-portal {
-      position: absolute; width: 470px; height: 470px; border-radius: 50%;
-      border: 12px solid rgba(255,255,255,0.08);
-      box-shadow: 0 0 0 1px rgba(255,255,255,.1) inset,
-                  0 0 90px rgba(124,92,255,.38),
-                  0 0 150px rgba(255,46,85,.14);
-      background: radial-gradient(circle at 50% 50%, rgba(124,92,255,.18), transparent 65%);
-    }
-    .hero-portal::after {
-      content: ""; position: absolute; inset: 28px; border-radius: 50%;
-      border: 2px solid rgba(255,255,255,.12);
+      position: absolute; width: 420px; height: 420px; border-radius: 50%;
+      border: 10px solid rgba(167, 139, 250, 0.18);
+      box-shadow: 0 0 0 1px rgba(255,255,255,.12) inset,
+                  0 0 80px rgba(167, 139, 250, .45);
+      background: radial-gradient(circle, rgba(124,58,237,.22), transparent 65%);
     }
     .hero-poster-card {
-      position: relative; width: 300px; aspect-ratio: 2 / 3;
-      border-radius: 16px; overflow: hidden;
+      position: relative; width: 270px; aspect-ratio: 2 / 3;
+      border-radius: 14px; overflow: hidden;
       transform: rotate(2deg);
-      box-shadow: 0 32px 70px rgba(0,0,0,.72), 0 0 0 1px rgba(255,255,255,.14);
-      background: linear-gradient(160deg, #2a1750, #0c0716);
+      box-shadow: 0 28px 60px rgba(0,0,0,.48), 0 0 0 3px var(--light);
+      background: linear-gradient(160deg, var(--primary), var(--dark));
     }
     .hero-poster-css {
       position: absolute; inset: 0; display: flex; flex-direction: column;
-      justify-content: flex-end; padding: 24px;
+      justify-content: flex-end; padding: 22px;
       background:
-        radial-gradient(circle at 30% 20%, rgba(255,46,85,.38), transparent 45%),
-        radial-gradient(circle at 80% 70%, rgba(91,75,219,.42), transparent 50%),
-        linear-gradient(150deg, #321b63, #120a24 70%);
+        radial-gradient(circle at 30% 20%, rgba(167,139,250,.5), transparent 50%),
+        radial-gradient(circle at 80% 70%, rgba(124,58,237,.6), transparent 50%),
+        linear-gradient(155deg, var(--primary), var(--dark) 75%);
       font-family: Poppins, Inter, sans-serif;
-      font-weight: 800; font-size: 25px; line-height: 1.08; color: #fff;
-      text-shadow: 0 2px 14px rgba(0,0,0,.65);
+      font-weight: 800; font-size: 22px; line-height: 1.1; color: var(--white);
+      text-shadow: 0 2px 12px rgba(0,0,0,.45);
     }
     .hero-poster-card img {
       position: absolute; inset: 0; width: 100%; height: 100%;
       object-fit: cover; z-index: 2;
     }
     .hero-dots {
-      position: absolute; bottom: 22px; left: 50%;
-      transform: translateX(-50%); display: flex; gap: 10px; z-index: 8;
+      position: absolute; bottom: 20px; left: 50%;
+      transform: translateX(-50%); display: flex; gap: 9px; z-index: 8;
     }
     .hero-dot {
       width: 8px; height: 8px; border-radius: 999px; border: 0; padding: 0;
-      background: rgba(255,255,255,.34); cursor: pointer; transition: all .2s;
+      background: rgba(255,255,255,.4); cursor: pointer; transition: all .2s;
     }
-    .hero-dot.active { width: 22px; background: var(--accent); }
+    .hero-dot.active { width: 22px; background: var(--light); }
 
     /* SECTIONS */
-    .section { margin-top: 46px; }
-    .section-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 20px; }
-    .section-title { font-family: Poppins, Inter, sans-serif; font-size: 23px; font-weight: 700; margin: 0; letter-spacing: -0.4px; }
-    .section-title span { color: var(--accent); }
-    .see-all { color: #cfc9dd; text-decoration: none; font-size: 12.5px; font-weight: 600; }
-    .see-all:hover { color: var(--accent); }
-    .movie-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 22px 16px; }
+    .section { margin-top: 44px; }
+    .section-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 18px; }
+    .section-title { font-family: Poppins, Inter, sans-serif; font-size: 22px; font-weight: 700; margin: 0; color: var(--dark); letter-spacing: -0.4px; }
+    .section-title span { color: var(--primary); }
+    .see-all { color: var(--primary); text-decoration: none; font-size: 12.5px; font-weight: 700; }
+    .see-all:hover { color: var(--dark); text-decoration: underline; }
+
+    /* MOVIE GRID & CARDS */
+    .movie-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 22px 16px; }
     .movie-card { min-width: 0; }
     .poster-wrap {
-      position: relative; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden;
-      background: #1a102c; border: 1px solid rgba(255,255,255,.07);
-      box-shadow: 0 10px 30px rgba(0,0,0,.34);
+      position: relative; aspect-ratio: 2 / 3; border-radius: 12px; overflow: hidden;
+      background: linear-gradient(160deg, var(--dark), var(--primary));
+      border: 1px solid rgba(124,58,237,.2);
+      box-shadow: 0 8px 24px rgba(49, 46, 129, .14);
       transition: transform .2s, border-color .2s, box-shadow .2s;
     }
     .movie-card:hover .poster-wrap {
       transform: translateY(-5px);
-      border-color: rgba(255,46,85,.55);
-      box-shadow: 0 18px 42px rgba(0,0,0,.55), 0 0 0 1px rgba(255,46,85,.22);
+      border-color: var(--primary);
+      box-shadow: 0 16px 36px rgba(49, 46, 129, .24), 0 0 0 2px rgba(124,58,237,.18);
     }
     .poster-css {
       position: absolute; inset: 0; display: flex; flex-direction: column;
-      justify-content: flex-end; padding: 14px;
+      justify-content: flex-end; padding: 13px;
       background:
-        radial-gradient(circle at 25% 20%, rgba(255,46,85,.34), transparent 45%),
-        radial-gradient(circle at 80% 75%, rgba(91,75,219,.44), transparent 50%),
-        linear-gradient(160deg, #25134a 0%, #100923 70%, #07040f 100%);
-      color: #fff; font-family: Poppins, Inter, sans-serif;
+        radial-gradient(circle at 25% 20%, rgba(167,139,250,.45), transparent 48%),
+        radial-gradient(circle at 80% 75%, rgba(124,58,237,.55), transparent 52%),
+        linear-gradient(160deg, var(--primary) 0%, var(--dark) 78%);
+      color: var(--white); font-family: Poppins, Inter, sans-serif;
     }
-    .poster-css strong { font-size: 14.5px; line-height: 1.16; text-shadow: 0 2px 8px rgba(0,0,0,.7); }
-    .poster-css span { font-size: 9.5px; color: #d8cff0; text-transform: uppercase; letter-spacing: .6px; margin-top: 4px; }
-    .poster-css .poster-genre { font-size: 9.5px; color: #ff9db0; margin-bottom: 6px; }
+    .poster-css strong { font-size: 13.5px; line-height: 1.16; text-shadow: 0 2px 6px rgba(0,0,0,.4); }
+    .poster-css span { font-size: 9px; color: #DDD6FE; text-transform: uppercase; letter-spacing: .5px; margin-top: 4px; }
+    .poster-css .poster-genre { font-size: 9px; color: #EDE9FE; margin-bottom: 5px; }
     .poster-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
     .rating-badge {
       position: absolute; top: 8px; left: 8px; z-index: 4;
-      background: rgba(5,3,10,.8); backdrop-filter: blur(4px);
-      color: #ffd166; border: 1px solid rgba(255,255,255,.12);
-      border-radius: 4px; padding: 3px 7px; font-size: 10.5px; font-weight: 700;
+      background: rgba(49, 46, 129, 0.9);
+      color: var(--white); border: 1px solid rgba(167,139,250,.5);
+      border-radius: 6px; padding: 3px 7px; font-size: 10.5px; font-weight: 700;
     }
     .fav-btn {
       position: absolute; top: 8px; right: 8px; z-index: 5;
       width: 30px; height: 30px; border-radius: 50%;
-      border: 1px solid rgba(255,255,255,.18);
-      background: rgba(5,3,10,.72); color: #fff;
+      border: 1px solid rgba(255,255,255,.35);
+      background: rgba(49, 46, 129, 0.82); color: var(--white);
       display: grid; place-items: center; cursor: pointer;
       font-size: 14px; line-height: 1; padding: 0;
       transition: all .18s;
     }
-    .fav-btn:hover { background: var(--accent); border-color: var(--accent); }
-    .fav-btn.active { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 16px rgba(255,46,85,.65); }
+    .fav-btn:hover { background: var(--primary); border-color: var(--primary); transform: scale(1.06); }
+    .fav-btn.active { background: var(--primary); border-color: var(--white); box-shadow: 0 0 14px rgba(124,58,237,.75); }
     .poster-overlay {
       position: absolute; inset: 0; z-index: 3;
       display: flex; align-items: center; justify-content: center;
-      background: linear-gradient(0deg, rgba(5,3,10,.7), rgba(5,3,10,.12));
-      color: #fff; text-decoration: none; font-size: 11.5px; font-weight: 700;
+      background: linear-gradient(0deg, rgba(49,46,129,.78), rgba(124,58,237,.18));
+      color: var(--white); text-decoration: none; font-size: 11px; font-weight: 700;
       letter-spacing: .5px; opacity: 0; transition: opacity .2s;
     }
     .poster-wrap:hover .poster-overlay { opacity: 1; }
     .movie-card-body { padding: 10px 2px 0; }
     .movie-title {
-      display: block; color: #f3f0fb; font-weight: 600; font-size: 13.2px;
+      display: block; color: var(--dark); font-weight: 700; font-size: 13px;
       line-height: 1.3; text-decoration: none;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
-    .movie-title:hover { color: var(--accent); }
+    .movie-title:hover { color: var(--primary); }
     .movie-meta {
-      color: #8f87a3; font-size: 11px; margin-top: 4px;
+      color: var(--muted); font-size: 11px; margin-top: 4px;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     .btn-remove {
-      margin-top: 7px; width: 100%; padding: 6px; font-size: 11px;
-      color: #ff9db0; background: rgba(255,46,85,.12);
-      border: 1px solid rgba(255,46,85,.35); border-radius: 6px;
+      margin-top: 7px; width: 100%; padding: 6px; font-size: 11px; font-weight: 600;
+      color: var(--dark); background: var(--bg);
+      border: 1px solid var(--light); border-radius: 6px;
       cursor: pointer; font-family: inherit;
     }
-    .btn-remove:hover { background: rgba(255,46,85,.22); }
+    .btn-remove:hover { background: var(--primary); color: var(--white); border-color: var(--primary); }
     .table-fav { position: static; width: 28px; height: 28px; }
 
     /* GENRES */
     .genre-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 16px; }
     .genre-card {
       position: relative; padding: 22px; border-radius: 14px;
-      text-decoration: none; color: #fff; overflow: hidden;
-      background: linear-gradient(135deg, rgba(91,75,219,.26), rgba(255,46,85,.12));
-      border: 1px solid rgba(255,255,255,.09);
-      transition: transform .2s, border-color .2s;
+      text-decoration: none; color: var(--white); overflow: hidden;
+      background: linear-gradient(135deg, var(--primary), var(--dark));
+      border: 1px solid rgba(167,139,250,.3);
+      box-shadow: 0 8px 24px rgba(49,46,129,.15);
+      transition: transform .2s, box-shadow .2s;
     }
-    .genre-card:nth-child(6n+2) { background: linear-gradient(135deg, rgba(255,46,85,.22), rgba(91,75,219,.14)); }
-    .genre-card:nth-child(6n+3) { background: linear-gradient(135deg, rgba(46,204,113,.16), rgba(91,75,219,.2)); }
-    .genre-card:nth-child(6n+4) { background: linear-gradient(135deg, rgba(255,184,0,.14), rgba(255,46,85,.16)); }
-    .genre-card:nth-child(6n+5) { background: linear-gradient(135deg, rgba(0,180,255,.16), rgba(91,75,219,.16)); }
-    .genre-card:hover { transform: translateY(-3px); border-color: rgba(255,46,85,.5); }
-    .genre-card h3 { font-family: Poppins, Inter, sans-serif; font-size: 18px; margin: 0 0 6px; }
-    .genre-card .raw { color: #b9b0d0; font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; }
-    .genre-card .count { margin-top: 14px; color: #ffb3c2; font-size: 12px; font-weight: 700; }
+    .genre-card:nth-child(3n+2) { background: linear-gradient(135deg, var(--dark), var(--primary)); }
+    .genre-card:nth-child(3n+3) { background: linear-gradient(135deg, var(--light), var(--primary)); color: var(--dark); }
+    .genre-card:hover { transform: translateY(-4px); box-shadow: 0 14px 34px rgba(124,58,237,.28); }
+    .genre-card h3 { font-family: Poppins, Inter, sans-serif; font-size: 18px; margin: 0 0 5px; }
+    .genre-card .raw { font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; opacity: .8; }
+    .genre-card .count { margin-top: 14px; font-size: 12px; font-weight: 800; opacity: .95; }
 
     /* FILTER + TABLE */
     .filter-bar {
       display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
-      margin: 18px 0 18px; padding: 14px 16px;
-      background: rgba(15,9,26,.82); border: 1px solid var(--border); border-radius: 12px;
+      margin: 16px 0 18px; padding: 14px 16px;
+      background: var(--white); border: 1px solid var(--border); border-radius: 14px;
+      box-shadow: 0 6px 18px rgba(49,46,129,.04);
     }
     .filter-bar input, .filter-bar select {
-      background: #0b0614; color: #f3effc; border: 1px solid rgba(255,255,255,.15);
-      border-radius: 6px; padding: 10px 12px; font-size: 13px; outline: none;
+      background: var(--bg); color: var(--dark);
+      border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 12px; font-size: 13px; outline: none;
       font-family: inherit;
     }
     .filter-bar input { flex: 1; min-width: 190px; }
-    .filter-bar input:focus, .filter-bar select:focus { border-color: var(--accent); }
-    .data-table-wrap {
-      overflow-x: auto; border-radius: 12px; border: 1px solid var(--border);
-      background: rgba(15,9,26,.72);
+    .filter-bar input:focus, .filter-bar select:focus {
+      border-color: var(--primary); background: var(--white);
+      box-shadow: 0 0 0 3px rgba(124,58,237,.12);
     }
-    .data-table { width: 100%; border-collapse: collapse; min-width: 1060px; font-size: 12.5px; }
+    .data-table-wrap {
+      overflow-x: auto; border-radius: 14px; border: 1px solid var(--border);
+      background: var(--white); box-shadow: 0 10px 30px rgba(49,46,129,.06);
+    }
+    .data-table { width: 100%; border-collapse: collapse; min-width: 1080px; font-size: 12.5px; }
     .data-table th {
-      text-align: left; padding: 12px 14px; color: #cfc6e6;
-      background: rgba(255,255,255,.04); font-size: 10.5px; letter-spacing: .6px;
-      text-transform: uppercase; border-bottom: 1px solid rgba(255,255,255,.08);
-      white-space: nowrap;
+      text-align: left; padding: 12px 14px; color: var(--white);
+      background: var(--dark); font-size: 10.5px; letter-spacing: .6px;
+      text-transform: uppercase; white-space: nowrap;
     }
     .data-table td {
-      padding: 11px 14px; border-bottom: 1px solid rgba(255,255,255,.06);
-      vertical-align: middle; color: #ece8f7;
+      padding: 11px 14px; border-bottom: 1px solid var(--border);
+      vertical-align: middle; color: var(--dark);
     }
-    .data-table tr:hover td { background: rgba(255,255,255,.022); }
+    .data-table tr:hover td { background: var(--bg); }
     .table-title-cell { display: flex; align-items: center; gap: 10px; min-width: 240px; }
     .mini-poster {
       width: 42px; height: 60px; border-radius: 6px; overflow: hidden;
-      position: relative; flex-shrink: 0; background: #1a102c;
-      border: 1px solid rgba(255,255,255,.1);
+      position: relative; flex-shrink: 0; background: var(--dark);
+      border: 1px solid rgba(124,58,237,.25);
     }
     .mini-poster .poster-css { padding: 5px; }
     .mini-poster .poster-css strong { font-size: 9px; }
     .mini-poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
-    .table-title-cell a { color: #fff; font-weight: 700; text-decoration: none; }
-    .table-title-cell a:hover { color: var(--accent); }
-    .table-sub { color: #8f87a3; font-size: 11px; margin-top: 3px; }
+    .table-title-cell a { color: var(--dark); font-weight: 700; text-decoration: none; }
+    .table-title-cell a:hover { color: var(--primary); }
+    .table-sub { color: var(--muted); font-size: 11px; margin-top: 3px; }
     .tag-chip, .genre-chip {
       display: inline-block; padding: 2px 7px; border-radius: 999px;
       font-size: 10px; margin: 1px 3px 1px 0; text-decoration: none;
-      white-space: nowrap;
+      white-space: nowrap; font-weight: 600;
     }
-    .genre-chip { background: rgba(255,46,85,.14); color: #ffb3c2; border: 1px solid rgba(255,46,85,.28); }
-    .tag-chip { background: rgba(91,75,219,.18); color: #c7bdff; border: 1px solid rgba(91,75,219,.3); }
-    .link-chip { color: #ff8fa6; text-decoration: none; font-size: 11px; margin-right: 8px; white-space: nowrap; }
-    .link-chip:hover { text-decoration: underline; }
+    .genre-chip { background: #EDE9FE; color: var(--dark); border: 1px solid var(--light); }
+    .genre-chip:hover { background: var(--primary); color: var(--white); border-color: var(--primary); }
+    .tag-chip { background: var(--bg); color: var(--primary); border: 1px solid rgba(167,139,250,.45); }
+    .link-chip { color: var(--primary); text-decoration: none; font-size: 11px; margin-right: 8px; font-weight: 700; white-space: nowrap; }
+    .link-chip:hover { text-decoration: underline; color: var(--dark); }
     .action-btns { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     .btn-outline-small {
       display: inline-flex; align-items: center; justify-content: center;
-      padding: 6px 10px; border-radius: 5px; font-size: 11px; text-decoration: none;
-      border: 1px solid rgba(255,255,255,.25); color: #ddd; background: transparent;
+      padding: 6px 10px; border-radius: 6px; font-size: 11px; text-decoration: none;
+      border: 1px solid var(--light); color: var(--dark); background: var(--white);
+      font-weight: 600;
     }
-    .btn-outline-small:hover { background: rgba(255,255,255,.08); }
+    .btn-outline-small:hover { background: var(--primary); color: var(--white); border-color: var(--primary); }
     .pagination { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; margin-top: 26px; }
     .page-link {
-      padding: 8px 12px; border-radius: 6px; text-decoration: none;
-      background: rgba(255,255,255,.06); color: #ddd; font-size: 12px;
-      border: 1px solid rgba(255,255,255,.08);
+      padding: 8px 12px; border-radius: 8px; text-decoration: none;
+      background: var(--white); color: var(--dark); font-size: 12px;
+      border: 1px solid var(--border); font-weight: 600;
     }
-    .page-link.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
+    .page-link:hover { border-color: var(--primary); color: var(--primary); }
+    .page-link.active { background: var(--primary); border-color: var(--primary); color: var(--white); font-weight: 700; }
     .page-link.disabled { opacity: .35; pointer-events: none; }
-    .page-ellipsis { color: #8f87a3; padding: 8px 4px; font-size: 12px; }
+    .page-ellipsis { color: var(--muted); padding: 8px 4px; font-size: 12px; }
 
     /* DETAIL */
-    .back-link { display: inline-flex; align-items: center; gap: 8px; color: #bdb5d0; text-decoration: none; font-size: 13px; margin: 6px 0 16px; }
-    .back-link:hover { color: var(--accent); }
+    .back-link { display: inline-flex; align-items: center; gap: 8px; color: var(--primary); text-decoration: none; font-size: 13px; font-weight: 600; margin: 6px 0 16px; }
+    .back-link:hover { color: var(--dark); }
     .detail-header {
-      display: grid; grid-template-columns: 290px 1fr; gap: 32px;
+      display: grid; grid-template-columns: 280px 1fr; gap: 32px;
       padding: 28px; border-radius: 20px; border: 1px solid var(--border);
-      background: rgba(15,9,26,.76); box-shadow: 0 24px 70px rgba(0,0,0,.35);
+      background: var(--white); box-shadow: 0 18px 50px rgba(49,46,129,.08);
     }
     .detail-poster {
       position: relative; aspect-ratio: 2 / 3; border-radius: 14px; overflow: hidden;
-      background: #1a102c; border: 1px solid rgba(255,255,255,.1);
-      box-shadow: 0 20px 50px rgba(0,0,0,.5);
+      background: var(--dark); border: 2px solid var(--light);
+      box-shadow: 0 18px 42px rgba(49,46,129,.22);
     }
-    .detail-poster .poster-css { padding: 20px; }
-    .detail-poster .poster-css strong { font-size: 20px; }
+    .detail-poster .poster-css { padding: 18px; }
+    .detail-poster .poster-css strong { font-size: 19px; }
     .detail-poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
-    .detail-info h1 { font-family: Poppins, Inter, sans-serif; font-size: clamp(28px, 4vw, 42px); line-height: 1.1; margin: 0 0 12px; letter-spacing: -0.8px; }
-    .detail-meta-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; color: #cfc6e6; font-size: 13px; margin-bottom: 14px; }
-    .detail-rating { color: #ffd166; font-weight: 700; }
+    .detail-info h1 { font-family: Poppins, Inter, sans-serif; font-size: clamp(26px, 3.8vw, 40px); line-height: 1.1; margin: 0 0 12px; color: var(--dark); letter-spacing: -0.8px; }
+    .detail-meta-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; color: var(--muted); font-size: 13px; margin-bottom: 14px; font-weight: 500; }
+    .detail-rating { color: var(--primary); font-weight: 800; }
     .detail-tags { margin: 14px 0; }
-    .detail-synopsis { color: #d5cfe4; font-size: 14px; line-height: 1.7; max-width: 800px; }
-    .detail-actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 20px; align-items: center; }
-    .detail-fav-btn { position: static; width: auto; height: auto; border-radius: 5px; padding: 10px 16px; font-size: 12px; display: inline-flex; gap: 8px; }
-    .sim-meta { color: #ffb3c2; font-size: 10.5px; margin-top: 5px; line-height: 1.4; }
+    .detail-synopsis { color: #3f3b6b; font-size: 14px; line-height: 1.7; max-width: 800px; }
+    .detail-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 20px; align-items: center; }
+    .detail-fav-btn { position: static; width: auto; height: auto; border-radius: 8px; padding: 10px 16px; font-size: 12px; display: inline-flex; gap: 8px; background: var(--primary); border-color: var(--primary); }
+    .detail-fav-btn:not(.active) { background: var(--bg); color: var(--dark); border-color: var(--light); }
+    .sim-meta { color: var(--primary); font-size: 10.5px; margin-top: 5px; line-height: 1.4; font-weight: 600; }
 
     /* AUTH / ACCOUNT */
-    .auth-wrap { max-width: 470px; margin: 34px auto; }
+    .auth-wrap { max-width: 460px; margin: 34px auto; }
     .auth-card {
-      background: rgba(18,10,31,.94); border: 1px solid rgba(255,255,255,.1);
-      border-radius: 18px; padding: 34px; box-shadow: 0 30px 80px rgba(0,0,0,.5);
+      background: var(--white); border: 1px solid var(--border);
+      border-radius: 20px; padding: 34px; box-shadow: 0 22px 60px rgba(49,46,129,.12);
     }
-    .auth-card h1 { font-family: Poppins, Inter, sans-serif; font-size: 27px; margin: 0 0 6px; }
-    .auth-card .sub { color: #9a91b0; font-size: 13px; margin-bottom: 22px; }
+    .auth-card h1 { font-family: Poppins, Inter, sans-serif; font-size: 26px; margin: 0 0 6px; color: var(--dark); }
+    .auth-card .sub { color: var(--muted); font-size: 13px; margin-bottom: 22px; }
     .form-group { margin-bottom: 16px; }
-    .form-group label { display: block; font-size: 12px; font-weight: 600; color: #cfc6e6; margin-bottom: 6px; }
+    .form-group label { display: block; font-size: 12px; font-weight: 700; color: var(--dark); margin-bottom: 6px; }
     .form-group input {
-      width: 100%; background: #0b0614; border: 1px solid rgba(255,255,255,.16);
-      border-radius: 8px; padding: 12px 14px; color: #fff; font-size: 14px;
+      width: 100%; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 14px; color: var(--dark); font-size: 14px;
       outline: none; font-family: inherit;
     }
-    .form-group input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255,46,85,.15); }
+    .form-group input:focus { border-color: var(--primary); background: var(--white); box-shadow: 0 0 0 3px rgba(124,58,237,.14); }
     .btn-primary.wide, .btn-outline.wide { width: 100%; justify-content: center; margin-top: 6px; }
-    .btn-outline.wide { cursor: pointer; font-family: inherit; }
+    .btn-outline.wide { cursor: pointer; font-family: inherit; border-color: var(--primary); color: var(--primary); }
+    .btn-outline.wide:hover { background: var(--primary); color: var(--white); }
     .form-error {
-      background: rgba(255,46,85,.12); border: 1px solid rgba(255,46,85,.4);
-      color: #ff9db0; padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 14px;
+      background: #FEF2F2; border: 1px solid #FCA5A5;
+      color: #B91C1C; padding: 10px 12px; border-radius: 10px; font-size: 12px; margin-bottom: 14px; font-weight: 500;
     }
     .form-success {
-      background: rgba(46,204,113,.12); border: 1px solid rgba(46,204,113,.4);
-      color: #8ff0b4; padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 14px;
+      background: #ECFDF5; border: 1px solid #6EE7B7;
+      color: #047857; padding: 10px 12px; border-radius: 10px; font-size: 12px; margin-bottom: 14px; font-weight: 500;
     }
-    .auth-alt { margin-top: 16px; font-size: 12px; color: #a79fbd; text-align: center; }
-    .auth-alt a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    .auth-alt { margin-top: 16px; font-size: 12.5px; color: var(--muted); text-align: center; }
+    .auth-alt a { color: var(--primary); text-decoration: none; font-weight: 700; }
+    .auth-alt a:hover { text-decoration: underline; }
+
     .account-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
     .panel {
-      background: rgba(18,10,31,.85); border: 1px solid var(--border);
-      border-radius: 14px; padding: 22px;
+      background: var(--white); border: 1px solid var(--border);
+      border-radius: 16px; padding: 24px; box-shadow: 0 8px 24px rgba(49,46,129,.05);
     }
-    .panel h3 { font-family: Poppins, Inter, sans-serif; margin: 0 0 14px; font-size: 17px; }
-    .info-row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px dashed rgba(255,255,255,.08); font-size: 13px; }
-    .info-row span:first-child { color: #9a91b0; }
+    .panel h3 { font-family: Poppins, Inter, sans-serif; margin: 0 0 14px; font-size: 17px; color: var(--dark); }
+    .info-row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px dashed var(--border); font-size: 13px; }
+    .info-row span:first-child { color: var(--muted); }
     .empty-box {
       text-align: center; padding: 50px 24px; border-radius: 16px;
-      background: rgba(18,10,31,.75); border: 1px dashed rgba(255,255,255,.14);
-      color: #b9b0d0;
+      background: var(--white); border: 1.5px dashed var(--light);
+      color: var(--muted); box-shadow: 0 8px 24px rgba(49,46,129,.04);
     }
-    .empty-box h2 { font-family: Poppins, Inter, sans-serif; color: #fff; margin: 0 0 8px; }
+    .empty-box h2 { font-family: Poppins, Inter, sans-serif; color: var(--dark); margin: 0 0 8px; }
 
     .site-footer {
-      border-top: 1px solid rgba(255,255,255,.07); margin-top: 55px;
-      padding: 28px 20px; text-align: center; color: #8f87a3; font-size: 12px;
+      background: var(--dark); color: #DDD6FE;
+      padding: 26px 20px; text-align: center; font-size: 12px;
+      margin-top: auto;
     }
+    .site-footer strong { color: var(--white); }
+
     @media (max-width: 980px) {
       .header-inner { flex-wrap: wrap; }
-      .main-nav { order: 3; width: 100%; overflow-x: auto; padding-bottom: 4px; gap: 20px; }
+      .main-nav { order: 3; width: 100%; overflow-x: auto; padding-bottom: 4px; gap: 18px; }
       .header-search { display: none; }
-      .hero-slides { min-height: 560px; }
-      .hero-slide { grid-template-columns: 1fr; padding: 36px 30px; }
+      .hero-slides { min-height: 520px; }
+      .hero-slide { grid-template-columns: 1fr; padding: 34px 28px; }
       .hero-art { display: none; }
       .detail-header { grid-template-columns: 1fr; }
-      .detail-poster { max-width: 260px; }
+      .detail-poster { max-width: 250px; }
       .account-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 620px) {
       .page-wrap { width: calc(100% - 24px); }
       .header-inner { padding: 14px 16px; }
-      .hero-slides { min-height: 500px; }
-      .hero-slide { padding: 28px 22px; }
-      .hero-title { font-size: 36px; }
+      .hero-slides { min-height: 480px; }
+      .hero-slide { padding: 26px 20px; }
+      .hero-title { font-size: 34px; }
       .hero-desc { font-size: 13px; }
-      .movie-grid { grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); gap: 16px 10px; }
+      .movie-grid { grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 16px 10px; }
     }
   </style>
 </head>
@@ -2362,7 +2360,7 @@ def create_app():
     {% block content %}{% endblock %}
   </main>
   <footer class="site-footer">
-    Muvi · MovieMatch — MovieLens Latest Small · FastAPI + PostgreSQL · item-item collaborative filtering
+    <strong>Muvi · MovieMatch</strong> — Purple Cinema Theme · MovieLens Latest Small · FastAPI + PostgreSQL · item-item collaborative filtering
   </footer>
   <script>
     (function () {
@@ -2454,6 +2452,7 @@ def create_app():
     {% for slide in slides %}
     <div class="hero-slide {% if loop.first %}active{% endif %}" style="{% if slide.backdrop_url %}--hero-bg: url('{{ slide.backdrop_url }}');{% endif %}">
       <div class="hero-content">
+        <span class="hero-badge">PHIM NỔI BẬT #{{ loop.index }}</span>
         <h1 class="hero-title">{{ slide.title_main }} <span>{{ slide.title_accent }}</span></h1>
         <p class="hero-desc">{{ slide.description }}</p>
         <div class="hero-stats">
@@ -2542,7 +2541,7 @@ def create_app():
 {% block content %}
 <div class="page-head">
   <div>
-    <h1 class="page-title">Danh sách <span style="color:var(--accent)">phim</span></h1>
+    <h1 class="page-title">Danh sách <span>phim</span></h1>
     <div class="page-sub">Hiển thị toàn bộ thông tin phim · {{ total }} kết quả</div>
   </div>
 </div>
@@ -2564,7 +2563,7 @@ def create_app():
     <option value="title_desc" {% if sort == 'title_desc' %}selected{% endif %}>Tên Z → A</option>
   </select>
   <button class="btn-primary small" type="submit">Lọc</button>
-  <a class="btn-outline small" href="/movies">Xóa lọc</a>
+  <a class="btn-outline small" href="/movies" style="border-color:var(--light);color:var(--dark)">Xóa lọc</a>
 </form>
 
 {% if movies %}
@@ -2576,6 +2575,7 @@ def create_app():
         <th>Thể loại</th>
         <th>Điểm TB</th>
         <th>Lượt đánh giá</th>
+        <th>Thời lượng</th>
         <th>Tags</th>
         <th>Liên kết</th>
         <th>Hành động</th>
@@ -2602,10 +2602,11 @@ def create_app():
           {% endfor %}
         </td>
         <td>
-          <strong style="color:#ffd166">{{ "%.2f"|format(m.average_rating or 0) }}/5</strong>
+          <strong style="color:var(--primary)">{{ "%.2f"|format(m.average_rating or 0) }}/5</strong>
           <div class="table-sub">{{ "%.1f"|format(m.rating10 or 0) }}/10</div>
         </td>
         <td>{{ m.rating_count or 0 }}</td>
+        <td>{{ m.duration_label }}</td>
         <td>
           {% for t in m.tags[:6] %}<span class="tag-chip">{{ t }}</span>{% endfor %}
           {% if not m.tags %}<span class="table-sub">—</span>{% endif %}
@@ -2633,7 +2634,7 @@ def create_app():
 <div class="empty-box">
   <h2>Không tìm thấy phim</h2>
   <p>Thử từ khóa khác hoặc xóa bộ lọc.</p>
-  <a class="btn-primary small" href="/movies">Xem tất cả phim</a>
+  <a class="btn-primary small" href="/movies" style="margin-top:14px">Xem tất cả phim</a>
 </div>
 {% endif %}
 
@@ -2659,7 +2660,7 @@ def create_app():
 {% block content %}
 <div class="page-head">
   <div>
-    <h1 class="page-title">Tìm <span style="color:var(--accent)">kiếm</span></h1>
+    <h1 class="page-title">Tìm <span>kiếm</span></h1>
     <div class="page-sub">Tìm phim theo tên trong MovieLens</div>
   </div>
 </div>
@@ -2710,7 +2711,7 @@ def create_app():
 {% block content %}
 <div class="page-head">
   <div>
-    <h1 class="page-title">Sắp xếp theo <span style="color:var(--accent)">thể loại</span></h1>
+    <h1 class="page-title">Sắp xếp theo <span>thể loại</span></h1>
     <div class="page-sub">{{ genres|length }} thể loại từ bộ dữ liệu MovieLens</div>
   </div>
 </div>
@@ -2733,7 +2734,7 @@ def create_app():
 <a class="back-link" href="/genres">← Tất cả thể loại</a>
 <div class="page-head">
   <div>
-    <h1 class="page-title">Thể loại: <span style="color:var(--accent)">{{ genre_vn }}</span></h1>
+    <h1 class="page-title">Thể loại: <span>{{ genre_vn }}</span></h1>
     <div class="page-sub">{{ genre }} · {{ total }} phim</div>
   </div>
 </div>
@@ -2776,7 +2777,7 @@ def create_app():
 {% block content %}
 <div class="page-head">
   <div>
-    <h1 class="page-title">Phim <span style="color:var(--accent)">yêu thích</span></h1>
+    <h1 class="page-title">Phim <span>yêu thích</span></h1>
     <div class="page-sub">Danh sách phim bạn đã lưu</div>
   </div>
 </div>
@@ -2787,7 +2788,7 @@ def create_app():
   <p>Bạn cần đăng nhập để xem và quản lý danh sách phim yêu thích.</p>
   <div style="display:flex; gap:10px; justify-content:center; margin-top:16px">
     <a class="btn-primary small" href="/login?next=/favorites">ĐĂNG NHẬP</a>
-    <a class="btn-outline small" href="/register?next=/favorites">ĐĂNG KÝ</a>
+    <a class="btn-outline small" href="/register?next=/favorites" style="border-color:var(--primary);color:var(--primary)">ĐĂNG KÝ</a>
   </div>
 </div>
 {% elif movies %}
@@ -2869,7 +2870,7 @@ def create_app():
 {% block content %}
 <div class="page-head">
   <div>
-    <h1 class="page-title">Quản lý <span style="color:var(--accent)">tài khoản</span></h1>
+    <h1 class="page-title">Quản lý <span>tài khoản</span></h1>
     <div class="page-sub">Thông tin tài khoản, phim yêu thích và bảo mật</div>
   </div>
 </div>
@@ -2896,7 +2897,7 @@ def create_app():
     <h3 style="margin-top:26px">Xóa tài khoản</h3>
     <form method="post" action="/account/delete" onsubmit="return confirm('Bạn chắc chắn muốn xóa tài khoản và toàn bộ phim yêu thích?');">
       <div class="form-group"><label>Nhập mật khẩu để xác nhận</label><input type="password" name="confirm_password" required></div>
-      <button class="btn-outline wide" type="submit" style="border-color:rgba(255,46,85,.5); color:#ff9db0">XÓA TÀI KHOẢN</button>
+      <button class="btn-outline wide" type="submit" style="border-color:#DC2626;color:#DC2626">XÓA TÀI KHOẢN</button>
     </form>
   </div>
 </div>
@@ -2950,10 +2951,10 @@ def create_app():
         </button>
       </form>
       {% if movie.imdb_id %}
-      <a class="btn-outline small" href="https://www.imdb.com/title/tt{{ movie.imdb_id }}/" target="_blank" rel="noopener">IMDb ↗</a>
+      <a class="btn-outline-small" href="https://www.imdb.com/title/tt{{ movie.imdb_id }}/" target="_blank" rel="noopener">IMDb ↗</a>
       {% endif %}
       {% if movie.tmdb_id %}
-      <a class="btn-outline small" href="https://www.themoviedb.org/movie/{{ movie.tmdb_id }}" target="_blank" rel="noopener">TMDB ↗</a>
+      <a class="btn-outline-small" href="https://www.themoviedb.org/movie/{{ movie.tmdb_id }}" target="_blank" rel="noopener">TMDB ↗</a>
       {% endif %}
       <a class="btn-primary small" href="#similar">Phim tương tự ↓</a>
     </div>
@@ -3077,9 +3078,9 @@ def create_app():
         return slides
 
     app = FastAPI(
-        title="MovieMatch — Muvi",
+        title="MovieMatch — Purple Cinema",
         description="MovieLens item-item collaborative filtering · FastAPI + PostgreSQL",
-        version="2.0.0",
+        version="2.1.0",
     )
 
     # ------------------------------------------------------------------
@@ -3088,12 +3089,8 @@ def create_app():
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def home_page(request: Request, db=Depends(get_db)):
         slides = build_home_slides(db)
-        hot_movies, _ = list_movies_service(
-            db, "", "", "count_desc", 1, 12
-        )
-        new_movies, _ = list_movies_service(
-            db, "", "", "year_desc", 1, 12
-        )
+        hot_movies, _ = list_movies_service(db, "", "", "count_desc", 1, 12)
+        new_movies, _ = list_movies_service(db, "", "", "year_desc", 1, 12)
         genres = get_genres_cached(db)[:8]
         return HTMLResponse(render_page(
             request, db, "home.html",
@@ -3138,9 +3135,7 @@ def create_app():
         total_pages = max(1, math.ceil(total / page_size)) if total else 1
         suggested = []
         if not q_clean:
-            suggested, _ = list_movies_service(
-                db, "", "", "count_desc", 1, 12
-            )
+            suggested, _ = list_movies_service(db, "", "", "count_desc", 1, 12)
         return HTMLResponse(render_page(
             request, db, "search.html",
             q=q_clean, movies=items, total=total, page=page,
@@ -3187,9 +3182,7 @@ def create_app():
         ))
 
     @app.get("/login", response_class=HTMLResponse, include_in_schema=False)
-    def login_page(
-        request: Request, next: str = "/", db=Depends(get_db)
-    ):
+    def login_page(request: Request, next: str = "/", db=Depends(get_db)):
         if get_current_user(request, db):
             return RedirectResponse("/account", status_code=303)
         return HTMLResponse(render_page(
@@ -3198,9 +3191,7 @@ def create_app():
         ))
 
     @app.get("/register", response_class=HTMLResponse, include_in_schema=False)
-    def register_page(
-        request: Request, next: str = "/", db=Depends(get_db)
-    ):
+    def register_page(request: Request, next: str = "/", db=Depends(get_db)):
         if get_current_user(request, db):
             return RedirectResponse("/account", status_code=303)
         return HTMLResponse(render_page(
@@ -3378,7 +3369,7 @@ def create_app():
         return resp
 
     # ------------------------------------------------------------------
-    # FAVORITE FORM ROUTE
+    # FAVORITES FORM ROUTE
     # ------------------------------------------------------------------
     @app.post("/favorites/toggle/{movie_id}", include_in_schema=False)
     def toggle_favorite_form(
