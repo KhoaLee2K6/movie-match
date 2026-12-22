@@ -1,11 +1,3 @@
-"""
-MovieMatch — KRYZON Purple Cinema UI (single-file complete application).
-
-Reads 4 MovieLens source CSVs (movies/ratings/links/tags).
-If *_ready.csv exists → uses them (fast path).
-If not → loads source CSVs and computes similarities on-the-fly in pure Python.
-"""
-
 import base64
 import csv
 import hashlib
@@ -57,6 +49,10 @@ SIGNIFICANCE_THRESHOLD = 10
 CANDIDATE_K = 60
 FINAL_K = 20
 MAX_TAGS_PER_MOVIE = 15
+
+# Chỉ coi PostgreSQL là "ready" khi có ít nhất chừng này phim.
+# Tránh DB cũ/demo 15 phim đè lên bộ CSV 9.742 phim.
+MIN_DB_MOVIES = 5000
 
 DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
@@ -193,6 +189,10 @@ ALL_MATCHED_RAW_GENRES = set()
 for _cat in GENRE_CATEGORIES[:-1]:
     ALL_MATCHED_RAW_GENRES |= _cat["match"]
 
+ALL_OTHER_RAW_GENRES = sorted(
+    set(GENRE_VN.keys()) - ALL_MATCHED_RAW_GENRES
+)
+
 CATEGORY_BY_SLUG = {c["slug"]: c for c in GENRE_CATEGORIES}
 
 RUNTIME = {
@@ -283,9 +283,8 @@ def get_runtime_minutes(movie_id: int) -> int:
 
 
 def get_movie_categories(genres_list: list) -> list:
-    """Map raw genres to the 10 target category dicts.
-    Guarantees every movie gets at least 1 category.
-    """
+    """Map raw genres to the 10 target categories.
+    Every movie gets at least 1 category."""
     cats = []
     matched_any = False
     for c in GENRE_CATEGORIES[:-1]:
@@ -298,7 +297,6 @@ def get_movie_categories(genres_list: list) -> list:
     return cats
 
 
-# Bảng màu poster dự phòng cho tất cả 9.742 phim
 POSTER_PALETTES = [
     ("#7C3AED", "#312E81", "#A78BFA"),
     ("#312E81", "#7C3AED", "#C4B5FD"),
@@ -338,7 +336,6 @@ def decorate_movie(d: dict) -> dict:
     d["poster_url"] = f"{TMDB_W500}{poster_path}" if poster_path else None
     d["backdrop_url"] = f"{TMDB_ORIG}{backdrop_path}" if backdrop_path else None
 
-    # Màu poster xác định theo movie_id
     p_bg1, p_bg2, p_accent = POSTER_PALETTES[mid % len(POSTER_PALETTES)]
     d["poster_bg1"] = p_bg1
     d["poster_bg2"] = p_bg2
@@ -869,8 +866,8 @@ def print_setup_help() -> None:
     print("Render.com deploy:")
     print("  1) Create PostgreSQL on Render, copy Internal Database URL")
     print("  2) Web Service → Environment → DATABASE_URL = <that URL>")
-    print("  3) Commit the 4 *_ready.csv files to the repo")
-    print("  4) In Render Shell: python moviematch.py load")
+    print("  3) Commit the 4 *_ready.csv files (or 4 CSVs in data/ml-latest-small/)")
+    print("  4) In Render Shell: python moviematch.py build && python moviematch.py load")
     print("  5) Open https://<your-app>.onrender.com/health")
 
 
@@ -1024,12 +1021,88 @@ def _load_ratings_data_into_store(store: dict) -> None:
     )
 
 
+def _load_movies_from_source() -> dict:
+    result = {}
+    if not MOVIES_SOURCE.exists():
+        return result
+    try:
+        with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    mid = int(row["movieId"])
+                except Exception:
+                    continue
+                result[mid] = {
+                    "movie_id": mid,
+                    "title": row.get("title") or "",
+                    "genres": row.get("genres") or "",
+                    "average_rating": 0.0,
+                    "rating_count": 0,
+                }
+    except Exception as exc:
+        print(f"[MovieMatch] WARN: read movies.csv failed: {exc}")
+    return result
+
+
+def _load_links_from_source() -> dict:
+    result = {}
+    if not LINKS_SOURCE.exists():
+        return result
+    try:
+        with LINKS_SOURCE.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    mid = int(row["movieId"])
+                except Exception:
+                    continue
+                imdb = (row.get("imdbId") or "").strip() or None
+                if imdb and imdb.lower() in ("nan", "none"):
+                    imdb = None
+                tmdb_raw = (row.get("tmdbId") or "").strip()
+                tmdb = None
+                if tmdb_raw and tmdb_raw.lower() not in ("nan", "none"):
+                    try:
+                        tmdb = int(float(tmdb_raw))
+                    except Exception:
+                        tmdb = None
+                result[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
+    except Exception as exc:
+        print(f"[MovieMatch] WARN: read links.csv failed: {exc}")
+    return result
+
+
+def _load_tags_from_source() -> dict:
+    result = {}
+    if not TAGS_SOURCE.exists():
+        return result
+    try:
+        tag_counts = {}
+        with TAGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    mid = int(row["movieId"])
+                except Exception:
+                    continue
+                tag = (row.get("tag") or "").strip()
+                if not tag:
+                    continue
+                tag_counts.setdefault(mid, {})
+                tag_counts[mid][tag] = tag_counts[mid].get(tag, 0) + 1
+        for mid, tc in tag_counts.items():
+            top = sorted(tc.items(), key=lambda kv: kv[1], reverse=True)[:MAX_TAGS_PER_MOVIE]
+            result[mid] = [t for t, _ in top]
+    except Exception as exc:
+        print(f"[MovieMatch] WARN: read tags.csv failed: {exc}")
+    return result
+
+
 def build_fallback_store() -> dict:
     movies_by_id = {}
     links_by_id = {}
     tags_by_id = {}
     similar_by_id = {}
 
+    # Phase 1 — ready CSVs (preferred if they contain full data)
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -1099,68 +1172,22 @@ def build_fallback_store() -> dict:
     except Exception as exc:
         print(f"[MovieMatch] WARN: ready-CSV fallback load failed: {exc}")
 
-    if not movies_by_id and MOVIES_SOURCE.exists():
-        try:
-            with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
-                for row in csv.DictReader(f):
-                    try:
-                        mid = int(row["movieId"])
-                    except Exception:
-                        continue
-                    movies_by_id[mid] = {
-                        "movie_id": mid,
-                        "title": row.get("title") or "",
-                        "genres": row.get("genres") or "",
-                        "average_rating": 0.0,
-                        "rating_count": 0,
-                    }
-            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies from movies.csv.")
-        except Exception as exc:
-            print(f"[MovieMatch] WARN: source movies load failed: {exc}")
+    # Phase 2 — source CSVs; reload if they contain MORE movies than ready/current
+    source_movies = _load_movies_from_source()
+    if source_movies and len(source_movies) > len(movies_by_id):
+        print(f"[MovieMatch] INFO: nạp lại {len(source_movies):,} phim từ movies.csv "
+              f"(thay cho {len(movies_by_id):,} phim hiện có).")
+        movies_by_id = source_movies
 
-    if not links_by_id and LINKS_SOURCE.exists():
-        try:
-            with LINKS_SOURCE.open("r", encoding="utf-8", newline="") as f:
-                for row in csv.DictReader(f):
-                    try:
-                        mid = int(row["movieId"])
-                    except Exception:
-                        continue
-                    imdb = (row.get("imdbId") or "").strip() or None
-                    if imdb and imdb.lower() in ("nan", "none"):
-                        imdb = None
-                    tmdb_raw = (row.get("tmdbId") or "").strip()
-                    tmdb = None
-                    if tmdb_raw and tmdb_raw.lower() not in ("nan", "none"):
-                        try:
-                            tmdb = int(float(tmdb_raw))
-                        except Exception:
-                            tmdb = None
-                    links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
-            print(f"[MovieMatch] INFO: Loaded {len(links_by_id):,} links from links.csv.")
-        except Exception as exc:
-            print(f"[MovieMatch] WARN: source links load failed: {exc}")
+    source_links = _load_links_from_source()
+    if source_links and len(source_links) > len(links_by_id):
+        print(f"[MovieMatch] INFO: nạp lại {len(source_links):,} links từ links.csv.")
+        links_by_id = source_links
 
-    if not tags_by_id and TAGS_SOURCE.exists():
-        try:
-            tag_counts = {}
-            with TAGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
-                for row in csv.DictReader(f):
-                    try:
-                        mid = int(row["movieId"])
-                    except Exception:
-                        continue
-                    tag = (row.get("tag") or "").strip()
-                    if not tag:
-                        continue
-                    tag_counts.setdefault(mid, {})
-                    tag_counts[mid][tag] = tag_counts[mid].get(tag, 0) + 1
-            for mid, tc in tag_counts.items():
-                top = sorted(tc.items(), key=lambda kv: kv[1], reverse=True)[:MAX_TAGS_PER_MOVIE]
-                tags_by_id[mid] = [t for t, _ in top]
-            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies from tags.csv.")
-        except Exception as exc:
-            print(f"[MovieMatch] WARN: source tags load failed: {exc}")
+    source_tags = _load_tags_from_source()
+    if source_tags and len(source_tags) > len(tags_by_id):
+        print(f"[MovieMatch] INFO: nạp lại tags cho {len(source_tags):,} phim từ tags.csv.")
+        tags_by_id = source_tags
 
     store = {
         "movies": movies_by_id,
@@ -1271,12 +1298,18 @@ def create_app():
                     conn.execute(text(statement))
         with engine.connect() as conn:
             cnt = conn.execute(text("SELECT COUNT(*) FROM movies")).scalar()
-            RUNTIME["db_connected"] = True
-            RUNTIME["db_ready"] = bool(cnt and int(cnt) > 0)
             scnt = conn.execute(
                 text("SELECT COUNT(*) FROM movie_similarities")
             ).scalar()
+            RUNTIME["db_connected"] = True
+            # Chỉ coi DB là ready khi có đủ phim (>= MIN_DB_MOVIES)
+            RUNTIME["db_ready"] = bool(cnt and int(cnt) >= MIN_DB_MOVIES)
             RUNTIME["db_similarities_ready"] = bool(scnt and int(scnt) > 0)
+            print(
+                f"[MovieMatch] INFO: DB connected: movies={cnt}, "
+                f"similarities={scnt}, db_ready={RUNTIME['db_ready']} "
+                f"(threshold={MIN_DB_MOVIES})"
+            )
     except Exception as exc:
         print(f"[MovieMatch] WARN: DB/schema init failed: {exc}")
         print("[MovieMatch] HINT: check DATABASE_URL env variable.")
@@ -1326,7 +1359,7 @@ def create_app():
         return out
 
     def get_categories_cached(db) -> list:
-        """Return the 10 target categories with movie counts across all 9,742 movies."""
+        """Return the 10 target categories with movie counts (9.742 movies)."""
         if RUNTIME["genres_cache"] is not None:
             return RUNTIME["genres_cache"]
 
@@ -1374,6 +1407,27 @@ def create_app():
         "title_asc": "LOWER(title) ASC, movie_id ASC",
         "title_desc": "LOWER(title) DESC, movie_id ASC",
     }
+
+    def add_genre_match_clause(tokens: list, params: dict, prefix: str) -> str:
+        parts = []
+        for i, tok in enumerate(tokens):
+            k = f"{prefix}{i}"
+            parts.append(
+                f"(genres = :{k}e OR genres LIKE :{k}s OR genres LIKE :{k}b OR genres LIKE :{k}m)"
+            )
+            params[f"{k}e"] = tok
+            params[f"{k}s"] = f"{tok}|%"
+            params[f"{k}b"] = f"%|{tok}"
+            params[f"{k}m"] = f"%|{tok}|%"
+        return "(" + " OR ".join(parts) + ")"
+
+    def add_category_clause(cat: dict, params: dict, prefix: str) -> str:
+        if cat["slug"] == "documentary-others":
+            tokens = ALL_OTHER_RAW_GENRES
+            parts = ["genres = ''", "genres IS NULL"]
+            parts.append(add_genre_match_clause(tokens, params, prefix + "o"))
+            return "(" + " OR ".join(parts) + ")"
+        return add_genre_match_clause(sorted(cat["match"]), params, prefix)
 
     def fetch_tags_db(db, movie_ids: list) -> dict:
         if not movie_ids:
@@ -1433,6 +1487,8 @@ def create_app():
         store = ensure_store()
         ql = (q or "").strip().lower()
         cat_slug = (category_slug or "").strip()
+        if cat_slug and cat_slug not in CATEGORY_BY_SLUG:
+            return [], 0
         filtered = []
         for m in store["movies"].values():
             if ql and ql not in (m.get("_title_lower") or ""):
@@ -1505,39 +1561,9 @@ def create_app():
                     params["pattern"] = f"%{q.strip()}%"
                 if category_slug and category_slug.strip():
                     cat = CATEGORY_BY_SLUG.get(category_slug.strip())
-                    if cat:
-                        if cat["slug"] == "documentary-others":
-                            # Others = genres not matching any of the first 9 categories,
-                            # OR movies with no genres / no matched category
-                            excluded = sorted(ALL_MATCHED_RAW_GENRES)
-                            excl_clauses = []
-                            for i, eg in enumerate(excluded):
-                                excl_clauses.append(f"genres NOT LIKE :ex{i}")
-                                params[f"ex{i}"] = f"%{eg}%"
-                            # A movie is in Others if it has no matched genres OR
-                            # its genres contain something outside ALL_MATCHED_RAW_GENRES
-                            # Simple SQL approximation: if it has no matched genre -> Others
-                            where.append("(" + " AND ".join(excl_clauses) + ")")
-                        else:
-                            match_list = sorted(cat["match"])
-                            or_clauses = []
-                            for i, mg in enumerate(match_list):
-                                or_clauses.append(f"genres LIKE :m{i} OR genres LIKE :m{i}s OR genres LIKE :m{i}m")
-                                params[f"m{i}"] = f"%|{mg}|%"
-                            # Better exact token match for pipe separated genres:
-                            # Use '(genres = :g OR genres LIKE :gp OR genres LIKE :gs OR genres LIKE :gm)'
-                            where.pop() if where[-1].startswith("(") and len(or_clauses) else None
-                            cat_clauses = []
-                            for i, mg in enumerate(match_list):
-                                cat_clauses.append(
-                                    f"(genres = :cg{i} OR genres LIKE :cgp{i} OR genres LIKE :cgs{i} OR genres LIKE :cgm{i})"
-                                )
-                                params[f"cg{i}"] = mg
-                                params[f"cgp{i}"] = f"{mg}|%"
-                                params[f"cgs{i}"] = f"%|{mg}"
-                                params[f"cgm{i}"] = f"%|{mg}|%"
-                            where.append("(" + " OR ".join(cat_clauses) + ")")
-
+                    if not cat:
+                        return [], 0
+                    where.append(add_category_clause(cat, params, "c"))
                 where_sql = " AND ".join(where)
                 order_sql = SORT_SQL.get(sort, SORT_SQL["count_desc"])
 
@@ -3183,7 +3209,7 @@ def create_app():
     app = FastAPI(
         title="KRYZON — MovieMatch",
         description="MovieLens item-item collaborative filtering · Purple Cinema",
-        version="3.0.0",
+        version="3.1.0",
     )
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -3563,6 +3589,7 @@ def create_app():
 
     @app.get("/health", include_in_schema=False)
     def health(db=Depends(get_db)):
+        store = RUNTIME["store"] or {}
         try:
             db.execute(text("SELECT 1"))
             tables = {}
@@ -3573,7 +3600,8 @@ def create_app():
                 tables[t] = db.execute(
                     text(f"SELECT COUNT(*) FROM {t}")
                 ).scalar()
-            if tables.get("movies", 0) and not RUNTIME["db_ready"]:
+            movies_in_db = int(tables.get("movies") or 0)
+            if movies_in_db >= MIN_DB_MOVIES:
                 RUNTIME["db_ready"] = True
             if tables.get("movie_similarities", 0):
                 RUNTIME["db_similarities_ready"] = True
@@ -3582,10 +3610,12 @@ def create_app():
                 "database": "connected",
                 "db_ready": RUNTIME["db_ready"],
                 "db_similarities_ready": RUNTIME["db_similarities_ready"],
+                "min_db_movies_threshold": MIN_DB_MOVIES,
                 "tables": tables,
+                "fallback_movies": len(store.get("movies", {})),
+                "fallback_similarities": len(store.get("similarities", {})),
             }
         except Exception as exc:
-            store = RUNTIME["store"] or {}
             return {
                 "status": "error",
                 "database": "error",
