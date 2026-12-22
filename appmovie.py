@@ -1,17 +1,39 @@
 """
-MovieMatch — single-file complete application.
+MovieMatch — Muvi-style UI (single-file complete application).
 
-Reads 4 MovieLens source CSVs (movies/ratings/links/tags).
-If *_ready.csv exists → uses them (fast path).
-If not → loads source CSVs and computes similarities on-the-fly in pure Python.
+Commands:
+    python moviematch.py build    # build data CSVs from MovieLens
+    python moviematch.py load     # load CSVs into PostgreSQL
+    python moviematch.py setup    # build + load
+    python moviematch.py serve    # start web server (default)
+    python moviematch.py help     # setup instructions
+
+Environment variables:
+    DATABASE_URL   PostgreSQL connection string
+    SESSION_SECRET optional HMAC secret for login cookie
+
+Data layout:
+    data/ml-latest-small/{movies.csv, ratings.csv, links.csv, tags.csv}
 """
 
 from __future__ import annotations
 
+import base64
+import csv
+import hashlib
+import hmac
+import json
+import math
 import os
+import re
+import secrets
 import sys
-from pathlib import Path
+import threading
+import time
 from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
 
 # ============================================================================
 # ENV LOADING
@@ -48,8 +70,6 @@ SIGNIFICANCE_THRESHOLD = 10
 CANDIDATE_K = 60
 FINAL_K = 20
 MAX_TAGS_PER_MOVIE = 15
-# Pure-Python similarity cap (avoid slow startup on huge datasets)
-PURE_PYTHON_MAX_RATINGS = 300_000
 
 DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
@@ -60,6 +80,126 @@ RENDER_DATABASE_URL_FALLBACK = (
     "rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@"
     "dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl"
 )
+
+TMDB_W500 = "https://image.tmdb.org/t/p/w500"
+TMDB_ORIG = "https://image.tmdb.org/t/p/original"
+
+POSTER_PATHS = {
+    122912: "/7WsyChQLEftFiDOVTGkv3hFpyyt.jpg",
+    2571: "/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg",
+    58559: "/qJ2tW6WMUDux911r6m7haRef0WH.jpg",
+    79132: "/oYuLEt3zVCKq57qu2F8dT7NIa6f.jpg",
+    109487: "/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
+    296: "/d5iIlFn5s0ImszYzBPb8JPIfbXD.jpg",
+    858: "/3bhkrj58Vtu7enYsRolD1fZdja1.jpg",
+    260: "/6FfCtAuVAW8XJjZ7eWeLibRLWTw.jpg",
+    1: "/uXDfjJbdP4ijW5hWSBrPrlKpxab.jpg",
+    2959: "/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg",
+    356: "/arw2vcBveWOVZr6pxd9XTd1TdQa.jpg",
+    318: "/9cqNxx0GxF0bflZmeSMuL5tnGzr.jpg",
+}
+
+BACKDROP_PATHS = {
+    122912: "/bOGkgRGdhrBYJSLpXaxhXVstddV.jpg",
+    2571: "/icmmSD4vTTDKOq2vvdulafOGw93.jpg",
+    58559: "/hqkIcbrOHL86UncnHIsHVcVmzue.jpg",
+    79132: "/s3TBrRGB1iav7gFOCNx3H31MoES.jpg",
+    109487: "/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
+    296: "/suaEOtk1N1sgg2MTM7oZd2cfVp3.jpg",
+    858: "/tmU7GeKVybMWFButWEGl2M4GeiP.jpg",
+    260: "/6FfCtAuVAW8XJjZ7eWeLibRLWTw.jpg",
+    1: "/3Rfvhy1Nl6sSGJwyjb0QRoMBGNZ.jpg",
+    2959: "/hZkgoQYus5vegHoetLkCJzb17zJ.jpg",
+    356: "/3h1JZGDhZ8nzxdgvkxha0hVVZ5w.jpg",
+    318: "/kXfqcdQKsToO0OUXHcrrNCHDBzO.jpg",
+}
+
+RUNTIME_BY_ID = {
+    122912: 149, 2571: 136, 58559: 152, 79132: 148, 109487: 169,
+    296: 154, 858: 175, 260: 121, 1: 81, 2959: 139, 356: 142, 318: 142,
+    1198: 115, 1214: 117, 589: 137, 1036: 127,
+}
+
+SYNOPSIS_BY_ID = {
+    122912: (
+        "With the Avengers and their allies having protected the world from "
+        "threats too large for any one hero to handle, a new danger emerges "
+        "from the cosmic shadows: Thanos. A despot of intergalactic infamy, "
+        "his goal is to collect all six Infinity Stones and inflict his "
+        "twisted will on all of reality."
+    ),
+    2571: (
+        "A computer hacker learns from mysterious rebels about the true "
+        "nature of his reality and his role in the war against its controllers."
+    ),
+    58559: (
+        "When the menace known as the Joker wreaks havoc and chaos on the "
+        "people of Gotham, Batman must accept one of the greatest "
+        "psychological and physical tests of his ability to fight injustice."
+    ),
+    79132: (
+        "A thief who steals corporate secrets through the use of dream-sharing "
+        "technology is given the inverse task of planting an idea into the "
+        "mind of a C.E.O."
+    ),
+    109487: (
+        "A team of explorers travel through a wormhole in space in an attempt "
+        "to ensure humanity's survival."
+    ),
+    296: (
+        "The lives of two mob hitmen, a boxer, a gangster and his wife, and a "
+        "pair of diner bandits intertwine in four tales of violence and redemption."
+    ),
+    858: (
+        "The aging patriarch of an organized crime dynasty transfers control "
+        "of his clandestine empire to his reluctant son."
+    ),
+    260: (
+        "Luke Skywalker joins forces with a Jedi Knight, a cocky pilot, a "
+        "Wookiee and two droids to save the galaxy from the Empire's "
+        "world-destroying battle station."
+    ),
+    1: (
+        "A cowboy doll is profoundly threatened and jealous when a new "
+        "spaceman action figure supplants him as top toy in a boy's bedroom."
+    ),
+}
+
+GENRE_VN = {
+    "Action": "Hành động",
+    "Adventure": "Phiêu lưu",
+    "Animation": "Hoạt hình",
+    "Children": "Gia đình / Thiếu nhi",
+    "Comedy": "Hài hước",
+    "Crime": "Hình sự",
+    "Documentary": "Tài liệu",
+    "Drama": "Chính kịch",
+    "Fantasy": "Giả tưởng",
+    "Film-Noir": "Phim đen",
+    "Horror": "Kinh dị",
+    "IMAX": "IMAX",
+    "Musical": "Âm nhạc",
+    "Mystery": "Bí ẩn",
+    "Romance": "Tình cảm",
+    "Sci-Fi": "Khoa học viễn tưởng",
+    "Thriller": "Ly kỳ / Giật gân",
+    "War": "Chiến tranh",
+    "Western": "Cao bồi / Viễn Tây",
+    "(no genres listed)": "Chưa phân loại",
+}
+
+RUNTIME = {
+    "db_ready": False,
+    "db_similarities_ready": False,
+    "store": None,
+    "genres_cache": None,
+}
+
+USER_STORE_FILE = DATA_DIR / "user_store.json"
+_user_file_lock = threading.Lock()
+SESSION_SECRET = os.getenv(
+    "SESSION_SECRET", "moviematch-muvi-dev-secret-change-me"
+).encode("utf-8")
 
 
 def normalize_database_url(url: str) -> str:
@@ -82,6 +222,269 @@ def resolve_database_url() -> str:
 
 
 DATABASE_URL = resolve_database_url()
+
+
+# ============================================================================
+# SMALL UTILITIES
+# ============================================================================
+
+def parse_year(title: str) -> int:
+    if not title:
+        return 0
+    m = re.search(r"\((\d{4})\)\s*$", title.strip())
+    if m:
+        return int(m.group(1))
+    m2 = re.search(r"\((\d{4})\)", title)
+    return int(m2.group(1)) if m2 else 0
+
+
+def clean_title(title: str) -> str:
+    t = re.sub(r"\s*\(\d{4}\)\s*$", "", (title or "").strip()).strip()
+    for suffix, prefix in ((", The", "The "), (", A", "A "), (", An", "An ")):
+        if t.endswith(suffix):
+            t = prefix + t[: -len(suffix)].strip()
+            break
+    t = t.replace(" - Part I", "")
+    return t
+
+
+def split_hero_title(title: str) -> tuple[str, str]:
+    t = clean_title(title)
+    if ":" in t:
+        a, b = t.split(":", 1)
+        return a.strip(), b.strip()
+    words = t.split()
+    if len(words) <= 1:
+        return t, ""
+    if len(words) == 2:
+        return words[0], words[1]
+    if words[0].lower() == "avengers":
+        return words[0], " ".join(words[1:])
+    return " ".join(words[:2]), " ".join(words[2:])
+
+
+def format_duration(minutes: int) -> str:
+    h = minutes // 60
+    m = minutes % 60
+    return f"{h}H {m:02d}M" if h else f"{m}M"
+
+
+def get_runtime_minutes(movie_id: int, title: str = "") -> int:
+    if int(movie_id) in RUNTIME_BY_ID:
+        return RUNTIME_BY_ID[int(movie_id)]
+    return 95 + (int(movie_id) * 7) % 55
+
+
+def decorate_movie(d: dict) -> dict:
+    title = d.get("title") or ""
+    d["title"] = title
+    d["clean_title"] = clean_title(title)
+    d["year"] = parse_year(title)
+    genres = d.get("genres") or ""
+    d["genres"] = genres
+    d["genres_list"] = [g for g in genres.split("|") if g]
+    d["genres_vn"] = [GENRE_VN.get(g, g) for g in d["genres_list"]]
+    avg = float(d.get("average_rating") or 0)
+    d["average_rating"] = avg
+    d["rating10"] = round(avg * 2, 1) if avg > 0 else 0.0
+    d["rating_count"] = int(float(d.get("rating_count") or 0))
+    mid = int(d.get("movie_id") or 0)
+    poster_path = POSTER_PATHS.get(mid)
+    backdrop_path = BACKDROP_PATHS.get(mid)
+    d["poster_url"] = f"{TMDB_W500}{poster_path}" if poster_path else None
+    d["backdrop_url"] = f"{TMDB_ORIG}{backdrop_path}" if backdrop_path else None
+    d["duration_minutes"] = get_runtime_minutes(mid, title)
+    d["duration_label"] = format_duration(d["duration_minutes"])
+    d["synopsis"] = SYNOPSIS_BY_ID.get(mid) or (
+        f"{d['clean_title']} ({d['year'] or 'N/A'}) là phim "
+        f"{', '.join(d['genres_vn']) or 'chưa phân loại'}, đạt "
+        f"{avg:.2f}/5 từ {d['rating_count']:,} lượt đánh giá trên MovieLens."
+    )
+    d.setdefault("tags", [])
+    d.setdefault("imdb_id", None)
+    d.setdefault("tmdb_id", None)
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", d["clean_title"]) if w]
+    d["poster_initials"] = "".join(w[0].upper() for w in words[:2]) or "M"
+    return d
+
+
+def enrich_fallback_movie(store: dict, movie_id: int) -> dict | None:
+    m = store["movies"].get(int(movie_id))
+    if not m:
+        return None
+    link = store["links"].get(int(movie_id)) or {}
+    d = {
+        "movie_id": int(movie_id),
+        "title": m.get("title") or "",
+        "genres": m.get("genres") or "",
+        "average_rating": m.get("average_rating") or 0,
+        "rating_count": m.get("rating_count") or 0,
+        "imdb_id": link.get("imdb_id"),
+        "tmdb_id": link.get("tmdb_id"),
+        "tags": store["tags"].get(int(movie_id), []),
+    }
+    return decorate_movie(d)
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+    )
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, hexhash = stored.split("$", 1)
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+        )
+        return hmac.compare_digest(dk.hex(), hexhash)
+    except Exception:
+        return False
+
+
+def make_session_token(user_id: int, username: str) -> str:
+    payload = f"{user_id}:{username}"
+    sig = hmac.new(SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    raw = f"{payload}:{sig}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def parse_session_token(token: str) -> dict | None:
+    try:
+        pad = "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode(token + pad).decode("utf-8")
+        user_id_s, username, sig = raw.rsplit(":", 2)
+        payload = f"{user_id_s}:{username}"
+        expected = hmac.new(
+            SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        return {"user_id": int(user_id_s), "username": username}
+    except Exception:
+        return None
+
+
+# ============================================================================
+# FILE USER STORE (fallback when PostgreSQL has no data / unavailable)
+# ============================================================================
+
+def _read_user_store_unlocked() -> dict:
+    if USER_STORE_FILE.exists():
+        try:
+            data = json.loads(USER_STORE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("next_user_id", 1)
+                data.setdefault("users", {})
+                data.setdefault("favorites", {})
+                return data
+        except Exception:
+            pass
+    return {"next_user_id": 1, "users": {}, "favorites": {}}
+
+
+def _write_user_store_unlocked(data: dict) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = USER_STORE_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        tmp.replace(USER_STORE_FILE)
+    except Exception as exc:
+        print(f"[MovieMatch] WARN: save user store failed: {exc}")
+
+
+def file_create_user(username: str, password_hash: str) -> tuple[dict | None, str | None]:
+    with _user_file_lock:
+        data = _read_user_store_unlocked()
+        key = username.strip().lower()
+        if key in data["users"]:
+            return None, "Tên đăng nhập đã tồn tại."
+        uid = int(data.get("next_user_id", 1))
+        data["next_user_id"] = uid + 1
+        user = {
+            "user_id": uid,
+            "username": username.strip(),
+            "password_hash": password_hash,
+            "created_at": datetime.utcnow().strftime("%Y-%m-%d"),
+        }
+        data["users"][key] = user
+        data["favorites"].setdefault(key, [])
+        _write_user_store_unlocked(data)
+        return dict(user), None
+
+
+def file_get_user_by_username(username: str) -> dict | None:
+    with _user_file_lock:
+        data = _read_user_store_unlocked()
+        u = data["users"].get(username.strip().lower())
+        return dict(u) if u else None
+
+
+def file_get_user_by_id(user_id: int) -> dict | None:
+    with _user_file_lock:
+        data = _read_user_store_unlocked()
+        for u in data["users"].values():
+            if int(u.get("user_id", -1)) == int(user_id):
+                return dict(u)
+        return None
+
+
+def file_change_password(user_id: int, new_hash: str) -> bool:
+    with _user_file_lock:
+        data = _read_user_store_unlocked()
+        for key, u in data["users"].items():
+            if int(u.get("user_id", -1)) == int(user_id):
+                u["password_hash"] = new_hash
+                _write_user_store_unlocked(data)
+                return True
+        return False
+
+
+def file_delete_user(user_id: int) -> bool:
+    with _user_file_lock:
+        data = _read_user_store_unlocked()
+        target_key = None
+        for key, u in data["users"].items():
+            if int(u.get("user_id", -1)) == int(user_id):
+                target_key = key
+                break
+        if not target_key:
+            return False
+        data["users"].pop(target_key, None)
+        data["favorites"].pop(target_key, None)
+        _write_user_store_unlocked(data)
+        return True
+
+
+def file_get_favorites(username: str) -> list[int]:
+    with _user_file_lock:
+        data = _read_user_store_unlocked()
+        key = username.strip().lower()
+        return [int(x) for x in data["favorites"].get(key, [])]
+
+
+def file_toggle_favorite(user_id: int, username: str, movie_id: int) -> tuple[bool, int]:
+    with _user_file_lock:
+        data = _read_user_store_unlocked()
+        key = username.strip().lower()
+        if key not in data["users"]:
+            return False, 0
+        favs = [int(x) for x in data["favorites"].get(key, [])]
+        mid = int(movie_id)
+        if mid in favs:
+            favs = [x for x in favs if x != mid]
+            favorited = False
+        else:
+            favs.append(mid)
+            favorited = True
+        data["favorites"][key] = favs
+        _write_user_store_unlocked(data)
+        return favorited, len(favs)
 
 
 # ============================================================================
@@ -130,6 +533,20 @@ CREATE TABLE IF NOT EXISTS movie_similarities (
     CHECK (rank >= 1)
 );
 
+CREATE TABLE IF NOT EXISTS app_users (
+    user_id       SERIAL PRIMARY KEY,
+    username      TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS user_favorites (
+    user_id    INTEGER NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+    movie_id   INTEGER NOT NULL REFERENCES movies(movie_id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, movie_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_movies_lower_title
     ON movies (LOWER(title));
 
@@ -138,11 +555,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_similarity_movie_rank
 
 CREATE INDEX IF NOT EXISTS idx_tags_movie_count
     ON movie_tags (movie_id, tag_count DESC);
+
+CREATE INDEX IF NOT EXISTS idx_user_favorites_user
+    ON user_favorites (user_id);
 """
 
 
 # ============================================================================
-# BUILD (offline, needs pandas/scipy/sklearn)
+# BUILD
 # ============================================================================
 
 def build_pipeline() -> None:
@@ -180,7 +600,6 @@ def build_pipeline() -> None:
         "imdbId": "imdb_id",
         "tmdbId": "tmdb_id",
     })
-
     tags = pd.read_csv(
         TAGS_SOURCE,
         usecols=["movieId", "tag"],
@@ -228,31 +647,21 @@ def build_pipeline() -> None:
     user_codes, _ = pd.factorize(filtered["userId"], sort=True)
 
     matrix = csr_matrix(
-        (
-            filtered["centered"].to_numpy(),
-            (movie_codes, user_codes),
-        ),
+        (filtered["centered"].to_numpy(), (movie_codes, user_codes)),
         shape=(len(movie_ids), int(user_codes.max()) + 1),
         dtype=np.float32,
     )
-
     observed = csr_matrix(
-        (
-            np.ones(len(filtered), dtype=np.int16),
-            (movie_codes, user_codes),
-        ),
+        (np.ones(len(filtered), dtype=np.int16), (movie_codes, user_codes)),
         shape=matrix.shape,
         dtype=np.int16,
     )
-
     movie_ids_array = movie_ids.to_numpy(dtype=np.int32)
 
     n_neighbors = min(CANDIDATE_K + 1, matrix.shape[0])
     model = NearestNeighbors(
-        metric="cosine",
-        algorithm="brute",
-        n_neighbors=n_neighbors,
-        n_jobs=-1,
+        metric="cosine", algorithm="brute",
+        n_neighbors=n_neighbors, n_jobs=-1,
     )
     model.fit(matrix)
     distances, neighbor_indices = model.kneighbors(matrix)
@@ -266,21 +675,16 @@ def build_pipeline() -> None:
             target_movie_id = int(movie_ids_array[target_index])
             if target_movie_id == int(source_movie_id):
                 continue
-
             common = int(
                 observed[source_index].multiply(observed[target_index]).sum()
             )
             if common < MIN_COMMON_RATERS:
                 continue
-
             raw = 1.0 - float(distance)
             if not np.isfinite(raw) or raw <= 0:
                 continue
-
             weight = min(common / SIGNIFICANCE_THRESHOLD, 1.0)
-            final_similarity = raw * weight
-            candidates.append((target_movie_id, final_similarity, common))
-
+            candidates.append((target_movie_id, raw * weight, common))
         candidates.sort(key=lambda t: (t[1], t[2]), reverse=True)
         for rank, (target_movie_id, similarity, common) in enumerate(
             candidates[:FINAL_K], start=1
@@ -321,10 +725,7 @@ def load_db() -> None:
                 f"Run: python {Path(__file__).name} build"
             )
 
-    pg_url = DATABASE_URL.replace(
-        "postgresql+psycopg://", "postgresql://", 1
-    )
-
+    pg_url = DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
     with psycopg.connect(pg_url) as conn:
         with conn.cursor() as cur:
             for statement in SCHEMA_SQL.split(";"):
@@ -333,7 +734,7 @@ def load_db() -> None:
                     cur.execute(statement)
 
             cur.execute(
-                "TRUNCATE movie_tags, movie_links, "
+                "TRUNCATE user_favorites, movie_tags, movie_links, "
                 "movie_similarities, movies;"
             )
 
@@ -364,8 +765,7 @@ def load_db() -> None:
 
             with cur.copy(
                 "COPY movie_similarities "
-                "(movie_id, similar_movie_id, similarity, "
-                "common_raters, rank) "
+                "(movie_id, similar_movie_id, similarity, common_raters, rank) "
                 "FROM STDIN WITH (FORMAT CSV, HEADER TRUE)"
             ) as copy:
                 with SIMILARITIES_READY.open("r", encoding="utf-8") as src:
@@ -400,10 +800,8 @@ def print_setup_help() -> None:
     is_windows = os.name == "nt"
     shell = os.environ.get("COMSPEC", "")
     is_powershell = is_windows and "powershell" in shell.lower()
-
     print("MovieMatch — setup guide for your OS")
     print("=" * 70)
-
     if is_windows:
         if is_powershell:
             print("Detected: Windows PowerShell\n")
@@ -417,7 +815,6 @@ def print_setup_help() -> None:
         print("Detected: Linux / macOS\n")
         print("  createdb moviematch")
         print(f"  export DATABASE_URL='{DEFAULT_DATABASE_URL}'")
-
     print("  python moviematch.py build")
     print("  python moviematch.py load")
     print("  python moviematch.py serve")
@@ -431,156 +828,158 @@ def print_setup_help() -> None:
 
 
 # ============================================================================
-# PURE-PYTHON SIMILARITY COMPUTATION
-# Used by fallback when similarities_ready.csv does not exist.
-# User-centric approach: O(u × r_u²) instead of O(m²).
+# FALLBACK STORE + LAZY PURE-PYTHON SIMILARITY
 # ============================================================================
 
-def compute_similarities_pure_python(
-    movies_by_id: dict[int, dict],
-    ratings_pairs: list[tuple[int, int, float]],
-) -> dict[int, list[dict]]:
-    """Compute item-item adjusted cosine + significance weighting.
+def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list[dict]:
+    movie_id = int(movie_id)
+    if movie_id in store["similarities"]:
+        return store["similarities"][movie_id][:limit]
 
-    Args:
-        movies_by_id: {movie_id: {...}}
-        ratings_pairs: list of (user_id, movie_id, rating)
+    rd = store.get("rating_data")
+    if not rd:
+        return []
+    valid = rd["valid_movies"]
+    if movie_id not in valid:
+        return []
+    cm = rd["centered_by_movie"].get(movie_id)
+    if not cm:
+        return []
 
-    Returns:
-        {movie_id: [{movie_id, similar_movie_id, similarity,
-                     common_raters, rank}, ...]}
-    """
-    if not ratings_pairs:
-        return {}
+    uc = rd["user_centered"]
+    norms = rd["norms"]
+    n1 = norms.get(movie_id, 0.0)
+    if n1 <= 0:
+        return []
 
-    # Build user -> {movie: rating} and movie counts
+    dot = defaultdict(float)
+    common = defaultdict(int)
+    for uid, r_c in cm.items():
+        umap = uc.get(uid)
+        if not umap:
+            continue
+        for other_mid, other_c in umap.items():
+            if other_mid == movie_id or other_mid not in valid:
+                continue
+            dot[other_mid] += r_c * other_c
+            common[other_mid] += 1
+
+    candidates: list[tuple[int, float, int]] = []
+    for other_mid, dval in dot.items():
+        c = common[other_mid]
+        if c < MIN_COMMON_RATERS:
+            continue
+        n2 = norms.get(other_mid, 0.0)
+        if n2 <= 0:
+            continue
+        cos = dval / (n1 * n2)
+        if not math.isfinite(cos):
+            continue
+        weight = min(c / SIGNIFICANCE_THRESHOLD, 1.0)
+        final = cos * weight
+        if final <= 0:
+            continue
+        candidates.append((int(other_mid), float(final), int(c)))
+
+    candidates.sort(key=lambda t: (t[1], t[2]), reverse=True)
+    rows = []
+    for rank, (other_mid, sim, c) in enumerate(candidates[:limit], start=1):
+        rows.append({
+            "movie_id": other_mid,
+            "similar_movie_id": other_mid,
+            "similarity": round(sim, 6),
+            "common_raters": c,
+            "rank": rank,
+        })
+    store["similarities"][movie_id] = rows
+    return rows
+
+
+def _prepare_movie_metadata(movies_by_id: dict[int, dict]) -> None:
+    for mid, m in movies_by_id.items():
+        title = m.get("title") or ""
+        m["_title_lower"] = title.lower()
+        m["_year"] = parse_year(title)
+        m["_clean_title"] = clean_title(title)
+        m["_genres_list"] = [g for g in (m.get("genres") or "").split("|") if g]
+
+
+def _load_ratings_data_into_store(store: dict) -> None:
+    if not RATINGS_SOURCE.exists():
+        return
     user_ratings: dict[int, dict[int, float]] = defaultdict(dict)
     movie_counts: dict[int, int] = defaultdict(int)
+    sums: dict[int, float] = defaultdict(float)
+    try:
+        with RATINGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    uid = int(row["userId"])
+                    mid = int(row["movieId"])
+                    rating = float(row["rating"])
+                except Exception:
+                    continue
+                if mid not in store["movies"]:
+                    continue
+                user_ratings[uid][mid] = rating
+                movie_counts[mid] += 1
+                sums[mid] += rating
+    except Exception as exc:
+        print(f"[MovieMatch] WARN: read ratings.csv failed: {exc}")
+        return
 
-    for uid, mid, rating in ratings_pairs:
-        if mid not in movies_by_id:
-            continue
-        user_ratings[uid][mid] = rating
-        movie_counts[mid] += 1
+    for mid, cnt in movie_counts.items():
+        if mid in store["movies"] and cnt > 0:
+            store["movies"][mid]["rating_count"] = cnt
+            store["movies"][mid]["average_rating"] = round(sums[mid] / cnt, 4)
 
-    if not user_ratings:
-        return {}
-
-    # Compute user means
+    valid_movies = {
+        mid for mid, cnt in movie_counts.items() if cnt >= MIN_RATINGS_PER_MOVIE
+    }
     user_means = {
         uid: sum(r.values()) / len(r.values())
         for uid, r in user_ratings.items() if r
     }
+    user_centered: dict[int, dict[int, float]] = {}
+    centered_by_movie: dict[int, dict[int, float]] = {mid: {} for mid in valid_movies}
 
-    # Filter movies with >= MIN_RATINGS_PER_MOVIE
-    valid_movies = {mid for mid, cnt in movie_counts.items()
-                    if cnt >= MIN_RATINGS_PER_MOVIE}
-
-    if len(valid_movies) < 2:
-        return {}
-
-    # Centered ratings per movie (only for valid movies)
-    # and norms
-    norms: dict[int, float] = {}
-    for uid, ratings in user_ratings.items():
-        mean = user_means[uid]
-        for mid, rating in ratings.items():
+    for uid, rmap in user_ratings.items():
+        mean = user_means.get(uid, 0.0)
+        uc: dict[int, float] = {}
+        for mid, rating in rmap.items():
             if mid not in valid_movies:
                 continue
-            # store centered rating inside a per-movie dict built later
-            # for norm computation we accumulate here:
-            pass
+            c = rating - mean
+            uc[mid] = c
+            centered_by_movie[mid][uid] = c
+        if uc:
+            user_centered[uid] = uc
 
-    # Build per-movie centered ratings: {mid: {uid: centered}}
-    centered: dict[int, dict[int, float]] = {mid: {} for mid in valid_movies}
-    for uid, ratings in user_ratings.items():
-        mean = user_means[uid]
-        for mid, rating in ratings.items():
-            if mid in valid_movies:
-                centered[mid][uid] = rating - mean
+    norms: dict[int, float] = {}
+    for mid, umap in centered_by_movie.items():
+        sq = sum(v * v for v in umap.values())
+        norms[mid] = math.sqrt(sq) if sq > 0 else 0.0
 
-    # Compute norms
-    for mid, r in centered.items():
-        sq = sum(v * v for v in r.values())
-        norms[mid] = sq ** 0.5 if sq > 0 else 0.0
+    store["rating_data"] = {
+        "user_centered": user_centered,
+        "centered_by_movie": centered_by_movie,
+        "norms": norms,
+        "valid_movies": valid_movies,
+        "movie_counts": dict(movie_counts),
+    }
+    print(
+        f"[MovieMatch] INFO: Built rating structures: "
+        f"{len(user_centered):,} users, {len(valid_movies):,} valid movies."
+    )
 
-    # User-centric pair accumulation: for each user,
-    # for each pair of movies they rated → accumulate dot + count
-    dot_products: dict[tuple[int, int], float] = defaultdict(float)
-    common_counts: dict[tuple[int, int], int] = defaultdict(int)
-
-    for uid, ratings in user_ratings.items():
-        mean = user_means[uid]
-        valid_rated = [
-            (mid, rating - mean)
-            for mid, rating in ratings.items()
-            if mid in valid_movies
-        ]
-        n = len(valid_rated)
-        for i in range(n):
-            mid1, r1 = valid_rated[i]
-            for j in range(i + 1, n):
-                mid2, r2 = valid_rated[j]
-                key = (mid1, mid2) if mid1 < mid2 else (mid2, mid1)
-                dot_products[key] += r1 * r2
-                common_counts[key] += 1
-
-    # Build similarity lists
-    similarities: dict[int, list[tuple[int, float, int]]] = defaultdict(list)
-    for (mid1, mid2), dot in dot_products.items():
-        common = common_counts[(mid1, mid2)]
-        if common < MIN_COMMON_RATERS:
-            continue
-        n1, n2 = norms[mid1], norms[mid2]
-        if n1 == 0 or n2 == 0:
-            continue
-        cosine = dot / (n1 * n2)
-        weight = min(common / SIGNIFICANCE_THRESHOLD, 1.0)
-        final = cosine * weight
-        if final <= 0:
-            continue
-        similarities[mid1].append((mid2, final, common))
-        similarities[mid2].append((mid1, final, common))
-
-    # Sort, take top FINAL_K, attach rank
-    result: dict[int, list[dict]] = {}
-    for mid, lst in similarities.items():
-        lst.sort(key=lambda x: (x[1], x[2]), reverse=True)
-        result[mid] = [
-            {
-                "movie_id": mid,
-                "similar_movie_id": m2,
-                "similarity": round(s, 6),
-                "common_raters": c,
-                "rank": rank,
-            }
-            for rank, (m2, s, c) in enumerate(lst[:FINAL_K], start=1)
-        ]
-
-    return result
-
-
-# ============================================================================
-# FALLBACK STORE — reads ready CSVs, source CSVs, or demo data
-# ============================================================================
 
 def build_fallback_store() -> dict:
-    """Load data into memory in priority order:
-        1. *_ready.csv (pre-computed; fastest)
-        2. Source MovieLens CSVs → compute similarities in pure Python
-        3. Built-in demo set (last resort)
-    """
-    import csv
-    import time
-
     movies_by_id: dict[int, dict] = {}
     links_by_id: dict[int, dict] = {}
     tags_by_id: dict[int, list[str]] = {}
     similar_by_id: dict[int, list[dict]] = {}
 
-    # ------------------------------------------------------------------
-    # Phase 1 — ready CSVs (preferred)
-    # ------------------------------------------------------------------
+    # Phase 1 — ready CSVs
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -647,19 +1046,10 @@ def build_fallback_store() -> dict:
                     })
             for mid in similar_by_id:
                 similar_by_id[mid].sort(key=lambda r: r["rank"])
-
-        if movies_by_id:
-            print(f"[MovieMatch] INFO: Fallback loaded from ready CSVs: "
-                  f"{len(movies_by_id):,} movies, {len(similar_by_id):,} "
-                  f"movies with similarities.")
     except Exception as exc:
         print(f"[MovieMatch] WARN: ready-CSV fallback load failed: {exc}")
 
-    # ------------------------------------------------------------------
-    # Phase 2 — source CSVs (movies + ratings + links + tags)
-    # ------------------------------------------------------------------
-    ratings_pairs: list[tuple[int, int, float]] = []
-
+    # Phase 2 — source CSVs
     if not movies_by_id and MOVIES_SOURCE.exists():
         try:
             with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
@@ -675,35 +1065,10 @@ def build_fallback_store() -> dict:
                         "average_rating": 0.0,
                         "rating_count": 0,
                     }
-
-            if RATINGS_SOURCE.exists():
-                sums: dict[int, float] = {}
-                counts: dict[int, int] = {}
-                with RATINGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
-                    for row in csv.DictReader(f):
-                        try:
-                            uid = int(row["userId"])
-                            mid = int(row["movieId"])
-                            rating = float(row["rating"])
-                        except Exception:
-                            continue
-                        if mid not in movies_by_id:
-                            continue
-                        sums[mid] = sums.get(mid, 0.0) + rating
-                        counts[mid] = counts.get(mid, 0) + 1
-                        ratings_pairs.append((uid, mid, rating))
-
-                for mid, cnt in counts.items():
-                    if mid in movies_by_id and cnt > 0:
-                        movies_by_id[mid]["rating_count"] = cnt
-                        movies_by_id[mid]["average_rating"] = round(sums[mid] / cnt, 4)
-
-            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies, "
-                  f"{len(ratings_pairs):,} ratings from source CSVs.")
+            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies from movies.csv.")
         except Exception as exc:
-            print(f"[MovieMatch] WARN: source movies/ratings load failed: {exc}")
+            print(f"[MovieMatch] WARN: source movies load failed: {exc}")
 
-    # links from source
     if not links_by_id and LINKS_SOURCE.exists():
         try:
             with LINKS_SOURCE.open("r", encoding="utf-8", newline="") as f:
@@ -723,11 +1088,10 @@ def build_fallback_store() -> dict:
                         except Exception:
                             tmdb = None
                     links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
-            print(f"[MovieMatch] INFO: Loaded {len(links_by_id):,} links.")
+            print(f"[MovieMatch] INFO: Loaded {len(links_by_id):,} links from links.csv.")
         except Exception as exc:
             print(f"[MovieMatch] WARN: source links load failed: {exc}")
 
-    # tags from source
     if not tags_by_id and TAGS_SOURCE.exists():
         try:
             tag_counts: dict[int, dict[str, int]] = {}
@@ -745,42 +1109,22 @@ def build_fallback_store() -> dict:
             for mid, tc in tag_counts.items():
                 top = sorted(tc.items(), key=lambda kv: kv[1], reverse=True)[:MAX_TAGS_PER_MOVIE]
                 tags_by_id[mid] = [t for t, _ in top]
-            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies.")
+            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies from tags.csv.")
         except Exception as exc:
             print(f"[MovieMatch] WARN: source tags load failed: {exc}")
 
-    # ------------------------------------------------------------------
-    # Phase 2.5 — compute similarities from ratings (pure Python)
-    # ------------------------------------------------------------------
-    if (not similar_by_id
-            and ratings_pairs
-            and movies_by_id
-            and len(ratings_pairs) <= PURE_PYTHON_MAX_RATINGS):
-        try:
-            t0 = time.time()
-            print(f"[MovieMatch] INFO: Computing similarities for "
-                  f"{len(ratings_pairs):,} ratings (pure Python)...")
-            computed = compute_similarities_pure_python(
-                movies_by_id, ratings_pairs
-            )
-            similar_by_id = computed
-            elapsed = time.time() - t0
-            print(f"[MovieMatch] INFO: Computed similarities for "
-                  f"{len(computed):,} movies in {elapsed:.1f}s.")
-        except Exception as exc:
-            print(f"[MovieMatch] WARN: pure-Python similarity computation failed: {exc}")
-    elif (not similar_by_id
-          and ratings_pairs
-          and len(ratings_pairs) > PURE_PYTHON_MAX_RATINGS):
-        print(f"[MovieMatch] WARN: {len(ratings_pairs):,} ratings exceeds "
-              f"pure-Python cap ({PURE_PYTHON_MAX_RATINGS:,}); "
-              f"skipping similarity computation. Run `python moviematch.py build` "
-              f"locally and commit similarities_ready.csv.")
+    store = {
+        "movies": movies_by_id,
+        "links": links_by_id,
+        "tags": tags_by_id,
+        "similarities": similar_by_id,
+        "rating_data": None,
+    }
 
-    # ------------------------------------------------------------------
-    # Phase 3 — demo data (last resort)
-    # ------------------------------------------------------------------
-    if not movies_by_id:
+    # Ratings stats + lazy similarity structures
+    if RATINGS_SOURCE.exists():
+        _load_ratings_data_into_store(store)
+    elif not movies_by_id:
         print("[MovieMatch] WARN: no CSV data found; using built-in demo set.")
         demo_movies = [
             (1, "Toy Story (1995)", "Adventure|Animation|Children|Comedy|Fantasy", 3.92, 215),
@@ -821,7 +1165,6 @@ def build_fallback_store() -> dict:
             imdb, tmdb = demo_links.get(mid, (None, None))
             links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
             tags_by_id[mid] = demo_tags.get(mid, [])
-
         demo_similar = {
             1: [(2, 0.45, 40, 1), (1036, 0.38, 35, 2), (260, 0.35, 30, 3)],
             260: [(2571, 0.52, 60, 1), (1198, 0.48, 55, 2), (1214, 0.41, 42, 3)],
@@ -830,23 +1173,18 @@ def build_fallback_store() -> dict:
         }
         for mid, lst in demo_similar.items():
             similar_by_id[mid] = [
-                {"movie_id": mid, "similar_movie_id": smid,
-                 "similarity": sim, "common_raters": common, "rank": rank}
+                {"movie_id": mid, "similar_movie_id": smid, "similarity": sim,
+                 "common_raters": common, "rank": rank}
                 for smid, sim, common, rank in lst
             ]
-            for smid, sim, common, rank in lst:
-                if smid not in similar_by_id:
-                    similar_by_id[smid] = [{
-                        "movie_id": smid, "similar_movie_id": mid,
-                        "similarity": sim, "common_raters": common, "rank": 1,
-                    }]
 
-    return {
-        "movies": movies_by_id,
-        "links": links_by_id,
-        "tags": tags_by_id,
-        "similarities": similar_by_id,
-    }
+    _prepare_movie_metadata(movies_by_id)
+    print(
+        f"[MovieMatch] INFO: Fallback store: {len(movies_by_id):,} movies, "
+        f"{len(links_by_id):,} links, {len(tags_by_id):,} tagged movies, "
+        f"{len(similar_by_id):,} precomputed similarity lists."
+    )
+    return store
 
 
 # ============================================================================
@@ -854,92 +1192,58 @@ def build_fallback_store() -> dict:
 # ============================================================================
 
 def create_app():
-    from fastapi import Depends, FastAPI, HTTPException, Query
-    from fastapi.responses import HTMLResponse
+    from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
+    from fastapi.responses import (
+        HTMLResponse, JSONResponse, RedirectResponse,
+    )
     from jinja2 import DictLoader, Environment
     from sqlalchemy import bindparam, create_engine, text
+    from sqlalchemy.exc import IntegrityError
     from sqlalchemy.orm import sessionmaker
 
-    engine = create_engine(
-        DATABASE_URL,
-        pool_pre_ping=True,
-        pool_size=2,
-        max_overflow=1,
-        pool_timeout=10,
-        pool_recycle=300,
-    )
+    engine_kwargs = {
+        "pool_pre_ping": True,
+        "pool_size": 2,
+        "max_overflow": 1,
+        "pool_timeout": 10,
+        "pool_recycle": 300,
+    }
+    if DATABASE_URL.startswith("postgresql"):
+        engine_kwargs["connect_args"] = {"connect_timeout": 5}
+    engine = create_engine(DATABASE_URL, **engine_kwargs)
 
     SessionLocal = sessionmaker(
-        bind=engine,
-        autoflush=False,
-        autocommit=False,
+        bind=engine, autoflush=False, autocommit=False,
         expire_on_commit=False,
     )
 
+    # Schema init + DB readiness probe
     try:
         with engine.begin() as conn:
             for statement in SCHEMA_SQL.split(";"):
                 statement = statement.strip()
                 if statement:
                     conn.execute(text(statement))
+        with engine.connect() as conn:
+            cnt = conn.execute(text("SELECT COUNT(*) FROM movies")).scalar()
+            RUNTIME["db_ready"] = bool(cnt and int(cnt) > 0)
+            scnt = conn.execute(
+                text("SELECT COUNT(*) FROM movie_similarities")
+            ).scalar()
+            RUNTIME["db_similarities_ready"] = bool(scnt and int(scnt) > 0)
     except Exception as exc:
-        print(f"[MovieMatch] WARN: schema init failed: {exc}")
+        print(f"[MovieMatch] WARN: DB/schema init failed: {exc}")
         print("[MovieMatch] HINT: check DATABASE_URL env variable.")
+        RUNTIME["db_ready"] = False
+        RUNTIME["db_similarities_ready"] = False
 
-    fallback = build_fallback_store()
+    def ensure_store() -> dict:
+        if RUNTIME["store"] is None:
+            RUNTIME["store"] = build_fallback_store()
+        return RUNTIME["store"]
 
-    def normalize_movie_row(row) -> dict:
-        d = dict(row)
-        d["average_rating"] = float(d.get("average_rating") or 0.0)
-        d["rating_count"] = int(float(d.get("rating_count") or 0))
-        if "similarity" in d:
-            d["similarity"] = float(d.get("similarity") or 0.0)
-        if "common_raters" in d:
-            d["common_raters"] = int(float(d.get("common_raters") or 0))
-        if "rank" in d:
-            d["rank"] = int(float(d.get("rank") or 0))
-        return d
-
-    def fallback_search(query: str, limit: int = 20) -> list[dict]:
-        q = query.lower().strip()
-        found = [
-            normalize_movie_row(m)
-            for m in fallback["movies"].values()
-            if q in (m.get("title") or "").lower()
-        ]
-        found.sort(
-            key=lambda m: (m["rating_count"], m["average_rating"]),
-            reverse=True,
-        )
-        return found[:limit]
-
-    def fallback_get_movie(movie_id: int) -> dict | None:
-        m = fallback["movies"].get(movie_id)
-        if not m:
-            return None
-        l = fallback["links"].get(movie_id, {})
-        return normalize_movie_row({
-            **m,
-            "imdb_id": l.get("imdb_id"),
-            "tmdb_id": l.get("tmdb_id"),
-        })
-
-    def fallback_get_similar(movie_id: int, limit: int = 20) -> list[dict]:
-        sims = fallback["similarities"].get(movie_id, [])[:limit]
-        out = []
-        for s in sims:
-            target = fallback_get_movie(s["similar_movie_id"])
-            if target:
-                out.append(normalize_movie_row({
-                    **target,
-                    "similarity": s["similarity"],
-                    "common_raters": s["common_raters"],
-                    "rank": s["rank"],
-                }))
-        return out
-
-    def fallback_fetch_tags(movie_ids: list[int]) -> dict[int, list[str]]:
-        return {mid: fallback["tags"].get(mid, []) for mid in movie_ids}
+    if not RUNTIME["db_ready"]:
+        ensure_store()
 
     def get_db():
         db = SessionLocal()
@@ -948,431 +1252,2228 @@ def create_app():
         finally:
             db.close()
 
-    SEARCH_MOVIES = text("""
-        SELECT movie_id, title, genres, average_rating, rating_count
-        FROM movies
-        WHERE LOWER(title) LIKE LOWER(:pattern)
-        ORDER BY rating_count DESC, average_rating DESC
-        LIMIT :limit
-    """)
+    def safe_next(next_url: str | None) -> str:
+        if not next_url:
+            return "/"
+        n = next_url.strip()
+        if n.startswith("/") and not n.startswith("//"):
+            return n
+        return "/"
 
-    GET_MOVIE = text("""
-        SELECT
-            m.movie_id, m.title, m.genres,
-            m.average_rating, m.rating_count,
-            l.imdb_id, l.tmdb_id
-        FROM movies AS m
-        LEFT JOIN movie_links AS l ON l.movie_id = m.movie_id
-        WHERE m.movie_id = :movie_id
-    """)
+    def pagination_pages(page: int, total_pages: int) -> list:
+        if total_pages <= 7:
+            return list(range(1, total_pages + 1))
+        pages = {1, total_pages, page - 1, page, page + 1}
+        if page <= 3:
+            pages.update([2, 3, 4])
+        if page >= total_pages - 2:
+            pages.update([total_pages - 3, total_pages - 2, total_pages - 1])
+        clean = sorted(p for p in pages if 1 <= p <= total_pages)
+        out: list = []
+        prev = 0
+        for p in clean:
+            if prev and p > prev + 1:
+                out.append(None)
+            out.append(p)
+            prev = p
+        return out
 
-    GET_SIMILAR_MOVIES = text("""
-        SELECT
-            m.movie_id, m.title, m.genres,
-            m.average_rating, m.rating_count,
-            s.similarity, s.common_raters, s.rank,
-            l.imdb_id, l.tmdb_id
-        FROM movie_similarities AS s
-        JOIN movies AS m ON m.movie_id = s.similar_movie_id
-        LEFT JOIN movie_links AS l ON l.movie_id = m.movie_id
-        WHERE s.movie_id = :movie_id
-        ORDER BY s.rank
-        LIMIT :limit
-    """)
+    # ------------------------------------------------------------------
+    # GENRES CACHE
+    # ------------------------------------------------------------------
+    def build_genre_list(counts: dict[str, int]) -> list[dict]:
+        items = []
+        for name, count in counts.items():
+            items.append({
+                "name": name,
+                "vn": GENRE_VN.get(name, name),
+                "count": int(count),
+                "url": quote(name, safe=""),
+            })
+        items.sort(key=lambda x: (-x["count"], x["vn"]))
+        return items
 
-    GET_TAGS_FOR_MOVIES = text("""
-        SELECT movie_id, tag, tag_count
-        FROM movie_tags
-        WHERE movie_id IN :movie_ids
-        ORDER BY movie_id, tag_count DESC
-    """)
+    def get_genres_cached(db) -> list[dict]:
+        if RUNTIME["genres_cache"] is not None:
+            return RUNTIME["genres_cache"]
+        counts: dict[str, int] = defaultdict(int)
+        if RUNTIME["db_ready"]:
+            try:
+                rows = db.execute(text("SELECT genres FROM movies")).scalars().all()
+                for g_str in rows:
+                    for g in (g_str or "").split("|"):
+                        if g:
+                            counts[g] += 1
+                RUNTIME["genres_cache"] = build_genre_list(counts)
+                return RUNTIME["genres_cache"]
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB genres failed: {exc}")
+        store = ensure_store()
+        for m in store["movies"].values():
+            for g in m.get("_genres_list") or []:
+                counts[g] += 1
+        RUNTIME["genres_cache"] = build_genre_list(counts)
+        return RUNTIME["genres_cache"]
 
-    BASE_HTML = """<!doctype html>
+    # ------------------------------------------------------------------
+    # DB HELPERS
+    # ------------------------------------------------------------------
+    SQL_YEAR_EXPR = (
+        r"COALESCE(CAST(substring(title from '\(([0-9]{4})\)') AS INTEGER), 0)"
+    )
+    SORT_SQL = {
+        "rating_desc": "average_rating DESC, rating_count DESC, movie_id ASC",
+        "count_desc": "rating_count DESC, average_rating DESC, movie_id ASC",
+        "year_desc": f"{SQL_YEAR_EXPR} DESC, rating_count DESC, movie_id ASC",
+        "year_asc": f"{SQL_YEAR_EXPR} ASC, rating_count DESC, movie_id ASC",
+        "title_asc": "LOWER(title) ASC, movie_id ASC",
+        "title_desc": "LOWER(title) DESC, movie_id ASC",
+    }
+
+    def fetch_tags_db(db, movie_ids: list[int]) -> dict[int, list[str]]:
+        if not movie_ids:
+            return {}
+        try:
+            stmt = text(
+                "SELECT movie_id, tag FROM movie_tags "
+                "WHERE movie_id IN :ids ORDER BY movie_id ASC, tag_count DESC"
+            ).bindparams(bindparam("ids", expanding=True))
+            res: dict[int, list[str]] = {}
+            for row in db.execute(stmt, {"ids": list(movie_ids)}).mappings().all():
+                mid = int(row["movie_id"])
+                if len(res.setdefault(mid, [])) < MAX_TAGS_PER_MOVIE:
+                    res[mid].append(row["tag"])
+            return res
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: fetch tags failed: {exc}")
+            return {}
+
+    def db_enrich_movies(db, rows) -> list[dict]:
+        if not rows:
+            return []
+        ids = [int(r["movie_id"]) for r in rows]
+        links_map: dict[int, dict] = {}
+        tags_map = fetch_tags_db(db, ids)
+        try:
+            stmt = text(
+                "SELECT movie_id, imdb_id, tmdb_id FROM movie_links "
+                "WHERE movie_id IN :ids"
+            ).bindparams(bindparam("ids", expanding=True))
+            for r in db.execute(stmt, {"ids": ids}).mappings().all():
+                links_map[int(r["movie_id"])] = {
+                    "imdb_id": r["imdb_id"], "tmdb_id": r["tmdb_id"]
+                }
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: fetch links failed: {exc}")
+        out = []
+        for r in rows:
+            mid = int(r["movie_id"])
+            link = links_map.get(mid, {})
+            d = {
+                "movie_id": mid,
+                "title": r["title"] or "",
+                "genres": r["genres"] or "",
+                "average_rating": r["average_rating"] or 0,
+                "rating_count": r["rating_count"] or 0,
+                "imdb_id": link.get("imdb_id"),
+                "tmdb_id": link.get("tmdb_id"),
+                "tags": tags_map.get(mid, []),
+            }
+            out.append(decorate_movie(d))
+        return out
+
+    # ------------------------------------------------------------------
+    # DATA SERVICES (DB first, fallback when needed)
+    # ------------------------------------------------------------------
+    def fallback_list_movies(
+        q: str, genre: str, sort: str, page: int, page_size: int
+    ) -> tuple[list[dict], int]:
+        store = ensure_store()
+        ql = (q or "").strip().lower()
+        g = (genre or "").strip()
+        filtered = []
+        for m in store["movies"].values():
+            if ql and ql not in (m.get("_title_lower") or ""):
+                continue
+            if g and g not in (m.get("_genres_list") or []):
+                continue
+            filtered.append(m)
+
+        if sort == "rating_desc":
+            filtered.sort(
+                key=lambda m: (
+                    float(m.get("average_rating") or 0),
+                    int(m.get("rating_count") or 0),
+                ),
+                reverse=True,
+            )
+        elif sort == "year_desc":
+            filtered.sort(
+                key=lambda m: (
+                    int(m.get("_year") or 0),
+                    int(m.get("rating_count") or 0),
+                ),
+                reverse=True,
+            )
+        elif sort == "year_asc":
+            filtered.sort(
+                key=lambda m: (
+                    int(m.get("_year") or 9999),
+                    -int(m.get("rating_count") or 0),
+                )
+            )
+        elif sort == "title_asc":
+            filtered.sort(key=lambda m: m.get("_title_lower") or "")
+        elif sort == "title_desc":
+            filtered.sort(
+                key=lambda m: m.get("_title_lower") or "", reverse=True
+            )
+        else:  # count_desc
+            filtered.sort(
+                key=lambda m: (
+                    int(m.get("rating_count") or 0),
+                    float(m.get("average_rating") or 0),
+                ),
+                reverse=True,
+            )
+
+        total = len(filtered)
+        start = (page - 1) * page_size
+        page_rows = filtered[start:start + page_size]
+        items = []
+        for m in page_rows:
+            item = enrich_fallback_movie(store, int(m["movie_id"]))
+            if item:
+                items.append(item)
+        return items, total
+
+    def list_movies_service(
+        db, q: str = "", genre: str = "", sort: str = "count_desc",
+        page: int = 1, page_size: int = 24,
+    ) -> tuple[list[dict], int]:
+        page = max(1, int(page))
+        page_size = max(1, min(100, int(page_size)))
+        if RUNTIME["db_ready"]:
+            try:
+                where = ["1=1"]
+                params: dict = {}
+                if q and q.strip():
+                    where.append("LOWER(title) LIKE LOWER(:pattern)")
+                    params["pattern"] = f"%{q.strip()}%"
+                if genre and genre.strip():
+                    g = genre.strip()
+                    where.append(
+                        "(genres = :g OR genres LIKE :gp OR genres LIKE :gs OR genres LIKE :gm)"
+                    )
+                    params["g"] = g
+                    params["gp"] = f"{g}|%"
+                    params["gs"] = f"%|{g}"
+                    params["gm"] = f"%|{g}|%"
+                where_sql = " AND ".join(where)
+                order_sql = SORT_SQL.get(sort, SORT_SQL["count_desc"])
+
+                count_sql = f"SELECT COUNT(*) FROM movies WHERE {where_sql}"
+                total = int(
+                    db.execute(text(count_sql), dict(params)).scalar() or 0
+                )
+                select_sql = (
+                    "SELECT movie_id, title, genres, average_rating, rating_count "
+                    f"FROM movies WHERE {where_sql} ORDER BY {order_sql} "
+                    "LIMIT :limit OFFSET :offset"
+                )
+                sel_params = dict(params)
+                sel_params["limit"] = page_size
+                sel_params["offset"] = (page - 1) * page_size
+                rows = db.execute(text(select_sql), sel_params).mappings().all()
+                return db_enrich_movies(db, rows), total
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB list failed, fallback: {exc}")
+        return fallback_list_movies(q, genre, sort, page, page_size)
+
+    def get_movie_service(db, movie_id: int) -> dict | None:
+        movie_id = int(movie_id)
+        if RUNTIME["db_ready"]:
+            try:
+                row = db.execute(
+                    text(
+                        "SELECT m.movie_id, m.title, m.genres, m.average_rating, "
+                        "m.rating_count, l.imdb_id, l.tmdb_id "
+                        "FROM movies m LEFT JOIN movie_links l "
+                        "ON l.movie_id = m.movie_id WHERE m.movie_id = :id"
+                    ),
+                    {"id": movie_id},
+                ).mappings().first()
+                if not row:
+                    return None
+                tags_map = fetch_tags_db(db, [movie_id])
+                d = {
+                    "movie_id": int(row["movie_id"]),
+                    "title": row["title"] or "",
+                    "genres": row["genres"] or "",
+                    "average_rating": row["average_rating"] or 0,
+                    "rating_count": row["rating_count"] or 0,
+                    "imdb_id": row["imdb_id"],
+                    "tmdb_id": row["tmdb_id"],
+                    "tags": tags_map.get(movie_id, []),
+                }
+                return decorate_movie(d)
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB get movie failed, fallback: {exc}")
+        store = ensure_store()
+        return enrich_fallback_movie(store, movie_id)
+
+    def fallback_get_similar(movie_id: int, limit: int = 20) -> list[dict]:
+        store = ensure_store()
+        sims = lazy_similar_for_movie(store, int(movie_id), limit)
+        out = []
+        for s in sims:
+            target = enrich_fallback_movie(store, int(s["similar_movie_id"]))
+            if not target:
+                continue
+            target["similarity"] = float(s.get("similarity") or 0)
+            target["common_raters"] = int(s.get("common_raters") or 0)
+            target["rank"] = int(s.get("rank") or 0)
+            out.append(target)
+        return out
+
+    def get_similar_service(db, movie_id: int, limit: int = 20) -> list[dict]:
+        movie_id = int(movie_id)
+        if RUNTIME["db_ready"] and RUNTIME["db_similarities_ready"]:
+            try:
+                stmt = text(
+                    "SELECT m.movie_id, m.title, m.genres, m.average_rating, "
+                    "m.rating_count, s.similarity, s.common_raters, s.rank, "
+                    "l.imdb_id, l.tmdb_id "
+                    "FROM movie_similarities s "
+                    "JOIN movies m ON m.movie_id = s.similar_movie_id "
+                    "LEFT JOIN movie_links l ON l.movie_id = m.movie_id "
+                    "WHERE s.movie_id = :id ORDER BY s.rank ASC LIMIT :limit"
+                )
+                rows = db.execute(
+                    stmt, {"id": movie_id, "limit": limit}
+                ).mappings().all()
+                if not rows:
+                    return []
+                ids = [int(r["movie_id"]) for r in rows]
+                tags_map = fetch_tags_db(db, ids)
+                out = []
+                for r in rows:
+                    mid = int(r["movie_id"])
+                    d = {
+                        "movie_id": mid,
+                        "title": r["title"] or "",
+                        "genres": r["genres"] or "",
+                        "average_rating": r["average_rating"] or 0,
+                        "rating_count": r["rating_count"] or 0,
+                        "imdb_id": r["imdb_id"],
+                        "tmdb_id": r["tmdb_id"],
+                        "tags": tags_map.get(mid, []),
+                        "similarity": r["similarity"],
+                        "common_raters": r["common_raters"],
+                        "rank": r["rank"],
+                    }
+                    out.append(decorate_movie(d))
+                return out
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB similar failed, fallback: {exc}")
+        return fallback_get_similar(movie_id, limit)
+
+    def get_movies_by_ids_service(db, ids: list[int]) -> list[dict]:
+        clean_ids = [int(i) for i in ids]
+        if not clean_ids:
+            return []
+        if RUNTIME["db_ready"]:
+            try:
+                stmt = text(
+                    "SELECT movie_id, title, genres, average_rating, rating_count "
+                    "FROM movies WHERE movie_id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True))
+                rows = db.execute(stmt, {"ids": clean_ids}).mappings().all()
+                items = db_enrich_movies(db, rows)
+                by_id = {int(m["movie_id"]): m for m in items}
+                return [by_id[i] for i in clean_ids if i in by_id]
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB get movies by ids failed: {exc}")
+        store = ensure_store()
+        out = []
+        for mid in clean_ids:
+            item = enrich_fallback_movie(store, mid)
+            if item:
+                out.append(item)
+        return out
+
+    # ------------------------------------------------------------------
+    # AUTH + FAVORITES SERVICES
+    # ------------------------------------------------------------------
+    def get_current_user(request: Request, db) -> dict | None:
+        token = request.cookies.get("mm_session")
+        if not token:
+            return None
+        parsed = parse_session_token(token)
+        if not parsed:
+            return None
+        if RUNTIME["db_ready"]:
+            try:
+                row = db.execute(
+                    text(
+                        "SELECT user_id, username, created_at FROM app_users "
+                        "WHERE user_id = :uid AND LOWER(username) = LOWER(:u)"
+                    ),
+                    {"uid": parsed["user_id"], "u": parsed["username"]},
+                ).mappings().first()
+                if row:
+                    return {
+                        "user_id": int(row["user_id"]),
+                        "username": row["username"],
+                        "created_at": str(row["created_at"])[:10],
+                        "source": "db",
+                    }
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB get_current_user failed: {exc}")
+        u = file_get_user_by_id(parsed["user_id"])
+        if u and u["username"].strip().lower() == parsed["username"].strip().lower():
+            return {
+                "user_id": int(u["user_id"]),
+                "username": u["username"],
+                "created_at": u.get("created_at", ""),
+                "source": "file",
+            }
+        return None
+
+    def authenticate_user(db, username: str, password: str) -> dict | None:
+        uname = username.strip()
+        if RUNTIME["db_ready"]:
+            try:
+                row = db.execute(
+                    text(
+                        "SELECT user_id, username, password_hash, created_at "
+                        "FROM app_users WHERE LOWER(username) = LOWER(:u)"
+                    ),
+                    {"u": uname},
+                ).mappings().first()
+                if row:
+                    if verify_password(password, row["password_hash"]):
+                        return {
+                            "user_id": int(row["user_id"]),
+                            "username": row["username"],
+                            "created_at": str(row["created_at"])[:10],
+                            "source": "db",
+                        }
+                    return None
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB auth failed: {exc}")
+        u = file_get_user_by_username(uname)
+        if u and verify_password(password, u.get("password_hash", "")):
+            return {
+                "user_id": int(u["user_id"]),
+                "username": u["username"],
+                "created_at": u.get("created_at", ""),
+                "source": "file",
+            }
+        return None
+
+    def create_user_account(db, username: str, password: str) -> tuple[dict | None, str | None]:
+        uname = username.strip()
+        pw_hash = hash_password(password)
+        if RUNTIME["db_ready"]:
+            try:
+                exists = db.execute(
+                    text(
+                        "SELECT 1 FROM app_users WHERE LOWER(username) = LOWER(:u)"
+                    ),
+                    {"u": uname},
+                ).first()
+                if exists:
+                    return None, "Tên đăng nhập đã tồn tại."
+                row = db.execute(
+                    text(
+                        "INSERT INTO app_users (username, password_hash) "
+                        "VALUES (:u, :p) RETURNING user_id, username, created_at"
+                    ),
+                    {"u": uname, "p": pw_hash},
+                ).mappings().first()
+                db.commit()
+                return {
+                    "user_id": int(row["user_id"]),
+                    "username": row["username"],
+                    "created_at": str(row["created_at"])[:10],
+                    "source": "db",
+                }, None
+            except IntegrityError:
+                db.rollback()
+                return None, "Tên đăng nhập đã tồn tại."
+            except Exception as exc:
+                db.rollback()
+                print(f"[MovieMatch] WARN: DB create user failed, fallback file: {exc}")
+        u, err = file_create_user(uname, pw_hash)
+        if err:
+            return None, err
+        return {
+            "user_id": int(u["user_id"]),
+            "username": u["username"],
+            "created_at": u.get("created_at", ""),
+            "source": "file",
+        }, None
+
+    def change_password_service(
+        db, user: dict, current_pw: str, new_pw: str
+    ) -> str | None:
+        if user.get("source") == "db":
+            try:
+                row = db.execute(
+                    text("SELECT password_hash FROM app_users WHERE user_id = :u"),
+                    {"u": user["user_id"]},
+                ).mappings().first()
+                if not row or not verify_password(current_pw, row["password_hash"]):
+                    return "Mật khẩu hiện tại không đúng."
+                db.execute(
+                    text(
+                        "UPDATE app_users SET password_hash = :p WHERE user_id = :u"
+                    ),
+                    {"p": hash_password(new_pw), "u": user["user_id"]},
+                )
+                db.commit()
+                return None
+            except Exception as exc:
+                db.rollback()
+                print(f"[MovieMatch] WARN: DB change password failed: {exc}")
+                return "Không thể đổi mật khẩu lúc này."
+        u = file_get_user_by_id(user["user_id"])
+        if not u or not verify_password(current_pw, u.get("password_hash", "")):
+            return "Mật khẩu hiện tại không đúng."
+        file_change_password(user["user_id"], hash_password(new_pw))
+        return None
+
+    def delete_account_service(db, user: dict, password: str) -> str | None:
+        if user.get("source") == "db":
+            try:
+                row = db.execute(
+                    text("SELECT password_hash FROM app_users WHERE user_id = :u"),
+                    {"u": user["user_id"]},
+                ).mappings().first()
+                if not row or not verify_password(password, row["password_hash"]):
+                    return "Mật khẩu xác nhận không đúng."
+                db.execute(
+                    text("DELETE FROM app_users WHERE user_id = :u"),
+                    {"u": user["user_id"]},
+                )
+                db.commit()
+                return None
+            except Exception as exc:
+                db.rollback()
+                print(f"[MovieMatch] WARN: DB delete user failed: {exc}")
+                return "Không thể xóa tài khoản lúc này."
+        u = file_get_user_by_id(user["user_id"])
+        if not u or not verify_password(password, u.get("password_hash", "")):
+            return "Mật khẩu xác nhận không đúng."
+        file_delete_user(user["user_id"])
+        return None
+
+    def get_favorite_ids_ordered(db, user: dict | None) -> list[int]:
+        if not user:
+            return []
+        if user.get("source") == "db":
+            try:
+                rows = db.execute(
+                    text(
+                        "SELECT movie_id FROM user_favorites WHERE user_id = :u "
+                        "ORDER BY created_at DESC, movie_id DESC"
+                    ),
+                    {"u": user["user_id"]},
+                ).scalars().all()
+                return [int(x) for x in rows]
+            except Exception as exc:
+                print(f"[MovieMatch] WARN: DB favorites failed: {exc}")
+                return []
+        return list(reversed(file_get_favorites(user["username"])))
+
+    def get_favorite_ids(db, user: dict | None) -> set[int]:
+        return set(get_favorite_ids_ordered(db, user))
+
+    def toggle_favorite_service(db, user: dict, movie_id: int) -> tuple[bool, int]:
+        if user.get("source") == "db":
+            try:
+                mid = int(movie_id)
+                uid = int(user["user_id"])
+                exists = db.execute(
+                    text(
+                        "SELECT 1 FROM user_favorites "
+                        "WHERE user_id = :u AND movie_id = :m"
+                    ),
+                    {"u": uid, "m": mid},
+                ).first()
+                if exists:
+                    db.execute(
+                        text(
+                            "DELETE FROM user_favorites "
+                            "WHERE user_id = :u AND movie_id = :m"
+                        ),
+                        {"u": uid, "m": mid},
+                    )
+                    favorited = False
+                else:
+                    db.execute(
+                        text(
+                            "INSERT INTO user_favorites (user_id, movie_id) "
+                            "VALUES (:u, :m) ON CONFLICT DO NOTHING"
+                        ),
+                        {"u": uid, "m": mid},
+                    )
+                    favorited = True
+                db.commit()
+                cnt = int(
+                    db.execute(
+                        text("SELECT COUNT(*) FROM user_favorites WHERE user_id = :u"),
+                        {"u": uid},
+                    ).scalar() or 0
+                )
+                return favorited, cnt
+            except Exception as exc:
+                db.rollback()
+                print(f"[MovieMatch] WARN: DB toggle favorite failed: {exc}")
+                return False, 0
+        return file_toggle_favorite(
+            user["user_id"], user["username"], int(movie_id)
+        )
+
+    # ------------------------------------------------------------------
+    # TEMPLATES
+    # ------------------------------------------------------------------
+    BASE_HTML = r"""<!doctype html>
 <html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}MovieMatch{% endblock %}</title>
+  <title>{% block title %}Muvi — MovieMatch{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800;900&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #f6f7fb; --surface: #fff; --text: #18202a;
-      --muted: #667085; --accent: #5b4bdb; --border: #e5e7eb;
+      --bg: #07040e;
+      --surface: #120a1f;
+      --text: #f5f3ff;
+      --muted: #a79fbd;
+      --accent: #ff2e55;
+      --accent-dark: #d81b43;
+      --gold: #ffb800;
+      --border: rgba(255,255,255,0.09);
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
       font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
       color: var(--text);
-      background: var(--bg);
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(circle at 12% 10%, rgba(91,75,219,0.16), transparent 38%),
+        radial-gradient(circle at 88% 4%, rgba(255,46,85,0.10), transparent 34%),
+        repeating-linear-gradient(115deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 32px),
+        repeating-linear-gradient(25deg, rgba(255,255,255,0.012) 0 1px, transparent 1px 32px);
+      background-attachment: fixed;
+      min-height: 100vh;
     }
+    a { color: inherit; }
     .site-header {
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 18px max(20px, calc((100% - 1040px) / 2));
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 60;
+      background: rgba(7,4,14,0.92);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid rgba(255,255,255,0.06);
     }
-    .brand { color: var(--text); font-weight: 800; text-decoration: none; }
-    .docs-link, .back { color: var(--accent); text-decoration: none; }
-    .container {
-      width: min(1040px, calc(100% - 40px));
-      margin: 0 auto; padding: 52px 0;
+    .header-inner {
+      max-width: 1320px; margin: 0 auto; padding: 16px 28px;
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 22px;
     }
-    .hero, .selected {
-      padding: 44px; border-radius: 24px;
-      background: #ece9ff; margin-bottom: 34px;
+    .brand {
+      font-family: Poppins, Inter, sans-serif;
+      font-size: 27px; font-weight: 800; letter-spacing: -0.8px;
+      text-decoration: none; color: #fff; display: inline-flex; align-items: center;
+      gap: 4px; flex-shrink: 0;
     }
-    .eyebrow {
-      color: var(--accent); font-weight: 800;
-      letter-spacing: .12em; font-size: .78rem;
+    .brand-dot { color: var(--accent); }
+    .main-nav { display: flex; align-items: center; gap: 26px; }
+    .nav-link {
+      color: #cfc9dd; text-decoration: none; font-size: 13.5px; font-weight: 600;
+      transition: color .18s; white-space: nowrap;
     }
-    h1 { font-size: clamp(2rem, 5vw, 3.6rem); line-height: 1.05; margin: 10px 0 16px; }
-    h2 { margin-top: 34px; }
-    .search { display: flex; gap: 10px; margin-top: 26px; }
-    .search input {
-      flex: 1; min-width: 0; padding: 14px 16px;
-      border: 1px solid var(--border); border-radius: 12px;
-      font-size: 1rem;
+    .nav-link:hover { color: #fff; }
+    .nav-link.active { color: var(--accent); }
+    .nav-dropdown { position: relative; }
+    .dropdown-menu {
+      display: none; position: absolute; top: 100%; left: 0;
+      min-width: 220px; padding: 10px; margin-top: 10px;
+      background: #120a1f; border: 1px solid var(--border);
+      border-radius: 10px; box-shadow: 0 22px 60px rgba(0,0,0,.55);
+      z-index: 100;
     }
-    button {
-      border: 0; border-radius: 12px; padding: 14px 20px;
-      color: #fff; background: var(--accent);
-      font-weight: 700; cursor: pointer;
+    .nav-dropdown:hover .dropdown-menu { display: block; }
+    .dropdown-menu a {
+      display: flex; justify-content: space-between; gap: 14px;
+      padding: 8px 10px; border-radius: 6px;
+      color: #d9d2ea; text-decoration: none; font-size: 12.5px;
     }
-    button:hover { opacity: .94; }
-    .chips {
-      display: flex; flex-wrap: wrap; align-items: center;
-      gap: 8px; margin-top: 14px; font-size: .85rem; color: var(--muted);
+    .dropdown-menu a:hover { background: rgba(255,46,85,.12); color: #fff; }
+    .dropdown-menu small { color: #8f87a3; }
+    .header-actions { display: flex; align-items: center; gap: 14px; }
+    .header-search { display: flex; align-items: center; }
+    .header-search input {
+      width: 155px; padding: 9px 10px; font-size: 12px;
+      color: #fff; background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.12); border-right: 0;
+      border-radius: 5px 0 0 5px; outline: none;
     }
-    .chip {
-      display: inline-block; padding: 5px 12px;
-      border-radius: 999px; border: 1px solid #d7d0ff;
-      background: #fff; color: var(--accent);
-      text-decoration: none; font-weight: 600;
-      font-size: .82rem;
+    .header-search input:focus { border-color: var(--accent); }
+    .header-search button {
+      padding: 9px 10px; border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 0 5px 5px 0; background: rgba(255,255,255,0.06);
+      color: #fff; cursor: pointer;
     }
-    .chip:hover { background: #f3f0ff; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
-      gap: 16px;
+    .btn-getstarted {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 11px 22px; border-radius: 4px;
+      background: var(--accent); color: #fff; text-decoration: none;
+      font-size: 11.5px; font-weight: 800; letter-spacing: .7px;
+      box-shadow: 0 8px 26px rgba(255,46,85,.28);
+      transition: background .18s, transform .18s;
+      white-space: nowrap;
     }
-    .card {
-      position: relative; display: block; padding: 22px;
-      border: 1px solid var(--border); border-radius: 16px;
-      background: var(--surface); color: var(--text);
-      text-decoration: none;
-      box-shadow: 0 6px 24px rgba(16,24,40,.05);
+    .btn-getstarted:hover { background: var(--accent-dark); transform: translateY(-1px); }
+    .user-chip {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 8px 13px; border-radius: 999px;
+      background: rgba(255,255,255,0.08); color: #fff;
+      text-decoration: none; font-size: 12.5px; font-weight: 600;
+      border: 1px solid rgba(255,255,255,0.1); white-space: nowrap;
     }
-    .card:hover { border-color: #cfc6ff; }
-    .card h3 { margin: 0 0 10px; }
-    .card p, .card small { color: var(--muted); }
-    .rank {
-      position: absolute; right: 16px; top: 16px;
-      color: var(--accent); font-weight: 800;
+    .user-chip:hover { border-color: rgba(255,46,85,.5); }
+    .fav-badge {
+      display: inline-grid; place-items: center;
+      min-width: 20px; height: 20px; padding: 0 5px;
+      border-radius: 999px; background: var(--accent);
+      color: #fff; font-size: 11px; font-weight: 800;
     }
-    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
-    .tag {
-      display: inline-block; padding: 2px 8px;
-      background: #eef2ff; color: var(--accent);
-      border-radius: 999px; font-size: .72rem; font-weight: 600;
+    .page-wrap { width: min(1320px, calc(100% - 40px)); margin: 0 auto; padding: 26px 0 40px; }
+    .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; margin: 8px 0 20px; }
+    .page-title { font-family: Poppins, Inter, sans-serif; font-size: clamp(26px, 3vw, 34px); margin: 0; letter-spacing: -0.5px; }
+    .page-sub { color: var(--muted); font-size: 13px; margin-top: 6px; }
+
+    /* HERO */
+    .hero-frame {
+      position: relative; border-radius: 8px; overflow: hidden;
+      background: #05030a; border: 1px solid rgba(255,255,255,0.06);
+      box-shadow: 0 34px 90px rgba(0,0,0,.62);
     }
-    .imdb {
-      display: inline-block; margin-top: 8px;
-      color: var(--accent); text-decoration: none;
-      font-size: .85rem; font-weight: 600;
+    .hero-slides { position: relative; min-height: 600px; }
+    .hero-slide {
+      position: absolute; inset: 0; opacity: 0; visibility: hidden;
+      transition: opacity .65s ease;
+      display: grid; grid-template-columns: 1.15fr .85fr;
+      align-items: center; padding: 54px 64px;
+      background-color: #05030a;
+      background-image:
+        linear-gradient(90deg, rgba(5,3,10,.98) 0%, rgba(5,3,10,.9) 42%, rgba(5,3,10,.38) 74%, rgba(5,3,10,.9) 100%),
+        var(--hero-bg, radial-gradient(circle at 70% 50%, #2a1446 0%, #0b0614 55%, #05030a 100%));
+      background-size: cover; background-position: center;
+    }
+    .hero-slide::before {
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background-image:
+        radial-gradient(1px 1px at 12% 22%, rgba(255,255,255,.55), transparent),
+        radial-gradient(1px 1px at 28% 66%, rgba(255,255,255,.4), transparent),
+        radial-gradient(1.4px 1.4px at 55% 18%, rgba(255,255,255,.5), transparent),
+        radial-gradient(1px 1px at 78% 42%, rgba(255,255,255,.35), transparent),
+        radial-gradient(1px 1px at 90% 80%, rgba(255,255,255,.35), transparent);
+      opacity: .55;
+    }
+    .hero-slide.active { opacity: 1; visibility: visible; z-index: 2; }
+    .hero-content { position: relative; z-index: 3; max-width: 590px; }
+    .hero-title {
+      font-family: Poppins, Inter, sans-serif;
+      font-size: clamp(40px, 5vw, 66px); line-height: 1.04;
+      font-weight: 800; letter-spacing: -1.5px; margin: 0 0 20px; color: #fff;
+    }
+    .hero-title span { color: var(--accent); }
+    .hero-desc {
+      color: #d8d4e6; font-size: 14.5px; line-height: 1.68;
+      margin: 0 0 24px; max-width: 530px;
+    }
+    .hero-stats { display: flex; flex-wrap: wrap; gap: 20px; margin-bottom: 28px; font-size: 13px; color: #f0ecfa; }
+    .stat { display: inline-flex; align-items: center; gap: 8px; }
+    .stat svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; }
+    .hero-buttons { display: flex; gap: 14px; flex-wrap: wrap; }
+    .btn-primary {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      background: var(--accent); color: #fff; text-decoration: none;
+      padding: 13px 26px; border-radius: 4px; border: 0;
+      font-family: inherit; font-size: 12px; font-weight: 800; letter-spacing: .6px;
+      cursor: pointer; box-shadow: 0 10px 28px rgba(255,46,85,.34);
+      transition: background .18s, transform .18s;
+    }
+    .btn-primary:hover { background: var(--accent-dark); transform: translateY(-1px); }
+    .btn-outline {
+      display: inline-flex; align-items: center; justify-content: center;
+      border: 1px solid rgba(255,255,255,.55); color: #fff;
+      background: transparent; text-decoration: none;
+      padding: 13px 24px; border-radius: 4px;
+      font-size: 12px; font-weight: 800; letter-spacing: .5px;
+      cursor: pointer; transition: background .18s;
+    }
+    .btn-outline:hover { background: rgba(255,255,255,.1); }
+    .btn-primary.small, .btn-outline.small { padding: 10px 16px; font-size: 11.5px; }
+    .hero-art {
+      position: relative; z-index: 2; height: 100%;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .hero-portal {
+      position: absolute; width: 470px; height: 470px; border-radius: 50%;
+      border: 12px solid rgba(255,255,255,0.08);
+      box-shadow: 0 0 0 1px rgba(255,255,255,.1) inset,
+                  0 0 90px rgba(124,92,255,.38),
+                  0 0 150px rgba(255,46,85,.14);
+      background: radial-gradient(circle at 50% 50%, rgba(124,92,255,.18), transparent 65%);
+    }
+    .hero-portal::after {
+      content: ""; position: absolute; inset: 28px; border-radius: 50%;
+      border: 2px solid rgba(255,255,255,.12);
+    }
+    .hero-poster-card {
+      position: relative; width: 300px; aspect-ratio: 2 / 3;
+      border-radius: 16px; overflow: hidden;
+      transform: rotate(2deg);
+      box-shadow: 0 32px 70px rgba(0,0,0,.72), 0 0 0 1px rgba(255,255,255,.14);
+      background: linear-gradient(160deg, #2a1750, #0c0716);
+    }
+    .hero-poster-css {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      justify-content: flex-end; padding: 24px;
+      background:
+        radial-gradient(circle at 30% 20%, rgba(255,46,85,.38), transparent 45%),
+        radial-gradient(circle at 80% 70%, rgba(91,75,219,.42), transparent 50%),
+        linear-gradient(150deg, #321b63, #120a24 70%);
+      font-family: Poppins, Inter, sans-serif;
+      font-weight: 800; font-size: 25px; line-height: 1.08; color: #fff;
+      text-shadow: 0 2px 14px rgba(0,0,0,.65);
+    }
+    .hero-poster-card img {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      object-fit: cover; z-index: 2;
+    }
+    .hero-dots {
+      position: absolute; bottom: 22px; left: 50%;
+      transform: translateX(-50%); display: flex; gap: 10px; z-index: 8;
+    }
+    .hero-dot {
+      width: 8px; height: 8px; border-radius: 999px; border: 0; padding: 0;
+      background: rgba(255,255,255,.34); cursor: pointer; transition: all .2s;
+    }
+    .hero-dot.active { width: 22px; background: var(--accent); }
+
+    /* SECTIONS */
+    .section { margin-top: 46px; }
+    .section-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 20px; }
+    .section-title { font-family: Poppins, Inter, sans-serif; font-size: 23px; font-weight: 700; margin: 0; letter-spacing: -0.4px; }
+    .section-title span { color: var(--accent); }
+    .see-all { color: #cfc9dd; text-decoration: none; font-size: 12.5px; font-weight: 600; }
+    .see-all:hover { color: var(--accent); }
+    .movie-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 22px 16px; }
+    .movie-card { min-width: 0; }
+    .poster-wrap {
+      position: relative; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden;
+      background: #1a102c; border: 1px solid rgba(255,255,255,.07);
+      box-shadow: 0 10px 30px rgba(0,0,0,.34);
+      transition: transform .2s, border-color .2s, box-shadow .2s;
+    }
+    .movie-card:hover .poster-wrap {
+      transform: translateY(-5px);
+      border-color: rgba(255,46,85,.55);
+      box-shadow: 0 18px 42px rgba(0,0,0,.55), 0 0 0 1px rgba(255,46,85,.22);
+    }
+    .poster-css {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      justify-content: flex-end; padding: 14px;
+      background:
+        radial-gradient(circle at 25% 20%, rgba(255,46,85,.34), transparent 45%),
+        radial-gradient(circle at 80% 75%, rgba(91,75,219,.44), transparent 50%),
+        linear-gradient(160deg, #25134a 0%, #100923 70%, #07040f 100%);
+      color: #fff; font-family: Poppins, Inter, sans-serif;
+    }
+    .poster-css strong { font-size: 14.5px; line-height: 1.16; text-shadow: 0 2px 8px rgba(0,0,0,.7); }
+    .poster-css span { font-size: 9.5px; color: #d8cff0; text-transform: uppercase; letter-spacing: .6px; margin-top: 4px; }
+    .poster-css .poster-genre { font-size: 9.5px; color: #ff9db0; margin-bottom: 6px; }
+    .poster-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
+    .rating-badge {
+      position: absolute; top: 8px; left: 8px; z-index: 4;
+      background: rgba(5,3,10,.8); backdrop-filter: blur(4px);
+      color: #ffd166; border: 1px solid rgba(255,255,255,.12);
+      border-radius: 4px; padding: 3px 7px; font-size: 10.5px; font-weight: 700;
+    }
+    .fav-btn {
+      position: absolute; top: 8px; right: 8px; z-index: 5;
+      width: 30px; height: 30px; border-radius: 50%;
+      border: 1px solid rgba(255,255,255,.18);
+      background: rgba(5,3,10,.72); color: #fff;
+      display: grid; place-items: center; cursor: pointer;
+      font-size: 14px; line-height: 1; padding: 0;
+      transition: all .18s;
+    }
+    .fav-btn:hover { background: var(--accent); border-color: var(--accent); }
+    .fav-btn.active { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 16px rgba(255,46,85,.65); }
+    .poster-overlay {
+      position: absolute; inset: 0; z-index: 3;
+      display: flex; align-items: center; justify-content: center;
+      background: linear-gradient(0deg, rgba(5,3,10,.7), rgba(5,3,10,.12));
+      color: #fff; text-decoration: none; font-size: 11.5px; font-weight: 700;
+      letter-spacing: .5px; opacity: 0; transition: opacity .2s;
+    }
+    .poster-wrap:hover .poster-overlay { opacity: 1; }
+    .movie-card-body { padding: 10px 2px 0; }
+    .movie-title {
+      display: block; color: #f3f0fb; font-weight: 600; font-size: 13.2px;
+      line-height: 1.3; text-decoration: none;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .movie-title:hover { color: var(--accent); }
+    .movie-meta {
+      color: #8f87a3; font-size: 11px; margin-top: 4px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .btn-remove {
+      margin-top: 7px; width: 100%; padding: 6px; font-size: 11px;
+      color: #ff9db0; background: rgba(255,46,85,.12);
+      border: 1px solid rgba(255,46,85,.35); border-radius: 6px;
+      cursor: pointer; font-family: inherit;
+    }
+    .btn-remove:hover { background: rgba(255,46,85,.22); }
+    .table-fav { position: static; width: 28px; height: 28px; }
+
+    /* GENRES */
+    .genre-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 16px; }
+    .genre-card {
+      position: relative; padding: 22px; border-radius: 14px;
+      text-decoration: none; color: #fff; overflow: hidden;
+      background: linear-gradient(135deg, rgba(91,75,219,.26), rgba(255,46,85,.12));
+      border: 1px solid rgba(255,255,255,.09);
+      transition: transform .2s, border-color .2s;
+    }
+    .genre-card:nth-child(6n+2) { background: linear-gradient(135deg, rgba(255,46,85,.22), rgba(91,75,219,.14)); }
+    .genre-card:nth-child(6n+3) { background: linear-gradient(135deg, rgba(46,204,113,.16), rgba(91,75,219,.2)); }
+    .genre-card:nth-child(6n+4) { background: linear-gradient(135deg, rgba(255,184,0,.14), rgba(255,46,85,.16)); }
+    .genre-card:nth-child(6n+5) { background: linear-gradient(135deg, rgba(0,180,255,.16), rgba(91,75,219,.16)); }
+    .genre-card:hover { transform: translateY(-3px); border-color: rgba(255,46,85,.5); }
+    .genre-card h3 { font-family: Poppins, Inter, sans-serif; font-size: 18px; margin: 0 0 6px; }
+    .genre-card .raw { color: #b9b0d0; font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; }
+    .genre-card .count { margin-top: 14px; color: #ffb3c2; font-size: 12px; font-weight: 700; }
+
+    /* FILTER + TABLE */
+    .filter-bar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      margin: 18px 0 18px; padding: 14px 16px;
+      background: rgba(15,9,26,.82); border: 1px solid var(--border); border-radius: 12px;
+    }
+    .filter-bar input, .filter-bar select {
+      background: #0b0614; color: #f3effc; border: 1px solid rgba(255,255,255,.15);
+      border-radius: 6px; padding: 10px 12px; font-size: 13px; outline: none;
+      font-family: inherit;
+    }
+    .filter-bar input { flex: 1; min-width: 190px; }
+    .filter-bar input:focus, .filter-bar select:focus { border-color: var(--accent); }
+    .data-table-wrap {
+      overflow-x: auto; border-radius: 12px; border: 1px solid var(--border);
+      background: rgba(15,9,26,.72);
+    }
+    .data-table { width: 100%; border-collapse: collapse; min-width: 1060px; font-size: 12.5px; }
+    .data-table th {
+      text-align: left; padding: 12px 14px; color: #cfc6e6;
+      background: rgba(255,255,255,.04); font-size: 10.5px; letter-spacing: .6px;
+      text-transform: uppercase; border-bottom: 1px solid rgba(255,255,255,.08);
+      white-space: nowrap;
+    }
+    .data-table td {
+      padding: 11px 14px; border-bottom: 1px solid rgba(255,255,255,.06);
+      vertical-align: middle; color: #ece8f7;
+    }
+    .data-table tr:hover td { background: rgba(255,255,255,.022); }
+    .table-title-cell { display: flex; align-items: center; gap: 10px; min-width: 240px; }
+    .mini-poster {
+      width: 42px; height: 60px; border-radius: 6px; overflow: hidden;
+      position: relative; flex-shrink: 0; background: #1a102c;
+      border: 1px solid rgba(255,255,255,.1);
+    }
+    .mini-poster .poster-css { padding: 5px; }
+    .mini-poster .poster-css strong { font-size: 9px; }
+    .mini-poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
+    .table-title-cell a { color: #fff; font-weight: 700; text-decoration: none; }
+    .table-title-cell a:hover { color: var(--accent); }
+    .table-sub { color: #8f87a3; font-size: 11px; margin-top: 3px; }
+    .tag-chip, .genre-chip {
+      display: inline-block; padding: 2px 7px; border-radius: 999px;
+      font-size: 10px; margin: 1px 3px 1px 0; text-decoration: none;
+      white-space: nowrap;
+    }
+    .genre-chip { background: rgba(255,46,85,.14); color: #ffb3c2; border: 1px solid rgba(255,46,85,.28); }
+    .tag-chip { background: rgba(91,75,219,.18); color: #c7bdff; border: 1px solid rgba(91,75,219,.3); }
+    .link-chip { color: #ff8fa6; text-decoration: none; font-size: 11px; margin-right: 8px; white-space: nowrap; }
+    .link-chip:hover { text-decoration: underline; }
+    .action-btns { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .btn-outline-small {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 6px 10px; border-radius: 5px; font-size: 11px; text-decoration: none;
+      border: 1px solid rgba(255,255,255,.25); color: #ddd; background: transparent;
+    }
+    .btn-outline-small:hover { background: rgba(255,255,255,.08); }
+    .pagination { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; margin-top: 26px; }
+    .page-link {
+      padding: 8px 12px; border-radius: 6px; text-decoration: none;
+      background: rgba(255,255,255,.06); color: #ddd; font-size: 12px;
+      border: 1px solid rgba(255,255,255,.08);
+    }
+    .page-link.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
+    .page-link.disabled { opacity: .35; pointer-events: none; }
+    .page-ellipsis { color: #8f87a3; padding: 8px 4px; font-size: 12px; }
+
+    /* DETAIL */
+    .back-link { display: inline-flex; align-items: center; gap: 8px; color: #bdb5d0; text-decoration: none; font-size: 13px; margin: 6px 0 16px; }
+    .back-link:hover { color: var(--accent); }
+    .detail-header {
+      display: grid; grid-template-columns: 290px 1fr; gap: 32px;
+      padding: 28px; border-radius: 20px; border: 1px solid var(--border);
+      background: rgba(15,9,26,.76); box-shadow: 0 24px 70px rgba(0,0,0,.35);
+    }
+    .detail-poster {
+      position: relative; aspect-ratio: 2 / 3; border-radius: 14px; overflow: hidden;
+      background: #1a102c; border: 1px solid rgba(255,255,255,.1);
+      box-shadow: 0 20px 50px rgba(0,0,0,.5);
+    }
+    .detail-poster .poster-css { padding: 20px; }
+    .detail-poster .poster-css strong { font-size: 20px; }
+    .detail-poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
+    .detail-info h1 { font-family: Poppins, Inter, sans-serif; font-size: clamp(28px, 4vw, 42px); line-height: 1.1; margin: 0 0 12px; letter-spacing: -0.8px; }
+    .detail-meta-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; color: #cfc6e6; font-size: 13px; margin-bottom: 14px; }
+    .detail-rating { color: #ffd166; font-weight: 700; }
+    .detail-tags { margin: 14px 0; }
+    .detail-synopsis { color: #d5cfe4; font-size: 14px; line-height: 1.7; max-width: 800px; }
+    .detail-actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 20px; align-items: center; }
+    .detail-fav-btn { position: static; width: auto; height: auto; border-radius: 5px; padding: 10px 16px; font-size: 12px; display: inline-flex; gap: 8px; }
+    .sim-meta { color: #ffb3c2; font-size: 10.5px; margin-top: 5px; line-height: 1.4; }
+
+    /* AUTH / ACCOUNT */
+    .auth-wrap { max-width: 470px; margin: 34px auto; }
+    .auth-card {
+      background: rgba(18,10,31,.94); border: 1px solid rgba(255,255,255,.1);
+      border-radius: 18px; padding: 34px; box-shadow: 0 30px 80px rgba(0,0,0,.5);
+    }
+    .auth-card h1 { font-family: Poppins, Inter, sans-serif; font-size: 27px; margin: 0 0 6px; }
+    .auth-card .sub { color: #9a91b0; font-size: 13px; margin-bottom: 22px; }
+    .form-group { margin-bottom: 16px; }
+    .form-group label { display: block; font-size: 12px; font-weight: 600; color: #cfc6e6; margin-bottom: 6px; }
+    .form-group input {
+      width: 100%; background: #0b0614; border: 1px solid rgba(255,255,255,.16);
+      border-radius: 8px; padding: 12px 14px; color: #fff; font-size: 14px;
+      outline: none; font-family: inherit;
+    }
+    .form-group input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255,46,85,.15); }
+    .btn-primary.wide, .btn-outline.wide { width: 100%; justify-content: center; margin-top: 6px; }
+    .btn-outline.wide { cursor: pointer; font-family: inherit; }
+    .form-error {
+      background: rgba(255,46,85,.12); border: 1px solid rgba(255,46,85,.4);
+      color: #ff9db0; padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 14px;
+    }
+    .form-success {
+      background: rgba(46,204,113,.12); border: 1px solid rgba(46,204,113,.4);
+      color: #8ff0b4; padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 14px;
+    }
+    .auth-alt { margin-top: 16px; font-size: 12px; color: #a79fbd; text-align: center; }
+    .auth-alt a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    .account-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    .panel {
+      background: rgba(18,10,31,.85); border: 1px solid var(--border);
+      border-radius: 14px; padding: 22px;
+    }
+    .panel h3 { font-family: Poppins, Inter, sans-serif; margin: 0 0 14px; font-size: 17px; }
+    .info-row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px dashed rgba(255,255,255,.08); font-size: 13px; }
+    .info-row span:first-child { color: #9a91b0; }
+    .empty-box {
+      text-align: center; padding: 50px 24px; border-radius: 16px;
+      background: rgba(18,10,31,.75); border: 1px dashed rgba(255,255,255,.14);
+      color: #b9b0d0;
+    }
+    .empty-box h2 { font-family: Poppins, Inter, sans-serif; color: #fff; margin: 0 0 8px; }
+
+    .site-footer {
+      border-top: 1px solid rgba(255,255,255,.07); margin-top: 55px;
+      padding: 28px 20px; text-align: center; color: #8f87a3; font-size: 12px;
+    }
+    @media (max-width: 980px) {
+      .header-inner { flex-wrap: wrap; }
+      .main-nav { order: 3; width: 100%; overflow-x: auto; padding-bottom: 4px; gap: 20px; }
+      .header-search { display: none; }
+      .hero-slides { min-height: 560px; }
+      .hero-slide { grid-template-columns: 1fr; padding: 36px 30px; }
+      .hero-art { display: none; }
+      .detail-header { grid-template-columns: 1fr; }
+      .detail-poster { max-width: 260px; }
+      .account-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 620px) {
-      .container { padding-top: 28px; }
-      .hero, .selected { padding: 26px; }
-      .search { flex-direction: column; }
+      .page-wrap { width: calc(100% - 24px); }
+      .header-inner { padding: 14px 16px; }
+      .hero-slides { min-height: 500px; }
+      .hero-slide { padding: 28px 22px; }
+      .hero-title { font-size: 36px; }
+      .hero-desc { font-size: 13px; }
+      .movie-grid { grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); gap: 16px 10px; }
     }
   </style>
 </head>
 <body>
   <header class="site-header">
-    <a class="brand" href="/">MovieMatch</a>
-    <a class="docs-link" href="/docs">API Docs</a>
+    <div class="header-inner">
+      <a class="brand" href="/">Muvi<span class="brand-dot">.</span></a>
+      <nav class="main-nav">
+        <a class="nav-link {% if request.url.path == '/' %}active{% endif %}" href="/">Trang chủ</a>
+        <a class="nav-link {% if request.url.path.startswith('/movies') or request.url.path.startswith('/movie/') or request.url.path.startswith('/recommendations/') %}active{% endif %}" href="/movies">Danh sách phim</a>
+        <div class="nav-dropdown">
+          <a class="nav-link {% if request.url.path.startswith('/genres') %}active{% endif %}" href="/genres">Thể loại ▾</a>
+          <div class="dropdown-menu">
+            {% for g in nav_genres %}
+            <a href="/genres/{{ g.url }}">{{ g.vn }} <small>{{ g.count }}</small></a>
+            {% endfor %}
+          </div>
+        </div>
+        <a class="nav-link {% if request.url.path.startswith('/favorites') %}active{% endif %}" href="/favorites">Yêu thích</a>
+        <a class="nav-link {% if request.url.path.startswith('/search') %}active{% endif %}" href="/search">Tìm kiếm</a>
+      </nav>
+      <div class="header-actions">
+        <form class="header-search" action="/search" method="get">
+          <input name="q" value="{{ header_q }}" placeholder="Tìm phim...">
+          <button type="submit" aria-label="Tìm kiếm">⌕</button>
+        </form>
+        {% if current_user %}
+        <a class="user-chip" href="/account">👤 {{ current_user.username }} <span class="fav-badge" id="fav-count-badge">{{ fav_count }}</span></a>
+        {% else %}
+        <a class="btn-getstarted" href="/login">ĐĂNG NHẬP</a>
+        {% endif %}
+      </div>
+    </div>
   </header>
-  <main class="container">
+  <main class="page-wrap">
     {% block content %}{% endblock %}
   </main>
+  <footer class="site-footer">
+    Muvi · MovieMatch — MovieLens Latest Small · FastAPI + PostgreSQL · item-item collaborative filtering
+  </footer>
+  <script>
+    (function () {
+      var slides = Array.prototype.slice.call(document.querySelectorAll('.hero-slide'));
+      var dots = Array.prototype.slice.call(document.querySelectorAll('.hero-dot'));
+      var idx = 0, timer = null;
+      function show(n) {
+        if (!slides.length) return;
+        idx = (n + slides.length) % slides.length;
+        slides.forEach(function (s, i) { s.classList.toggle('active', i === idx); });
+        dots.forEach(function (d, i) { d.classList.toggle('active', i === idx); });
+      }
+      function start() {
+        if (timer) clearInterval(timer);
+        if (slides.length > 1) timer = setInterval(function () { show(idx + 1); }, 7000);
+      }
+      dots.forEach(function (d, i) {
+        d.addEventListener('click', function () { show(i); start(); });
+      });
+      show(0); start();
+
+      document.addEventListener('click', async function (e) {
+        var btn = e.target.closest('[data-fav-btn]');
+        if (!btn) return;
+        e.preventDefault();
+        var mid = btn.getAttribute('data-fav-btn');
+        try {
+          var res = await fetch('/api/favorites/toggle/' + mid, {
+            method: 'POST', credentials: 'same-origin'
+          });
+          if (res.status === 401) {
+            window.location.href = '/login?next=' + encodeURIComponent(window.location.pathname + window.location.search);
+            return;
+          }
+          var data = await res.json();
+          if (!res.ok) { alert(data.detail || 'Có lỗi xảy ra'); return; }
+          document.querySelectorAll('[data-fav-btn="' + mid + '"]').forEach(function (b) {
+            b.classList.toggle('active', !!data.favorited);
+            b.title = data.favorited ? 'Đã yêu thích' : 'Yêu thích';
+          });
+          var badge = document.getElementById('fav-count-badge');
+          if (badge) badge.textContent = data.count;
+        } catch (err) {
+          console.error(err);
+        }
+      });
+    })();
+  </script>
 </body>
 </html>
 """
 
-    INDEX_HTML = """{% extends "base.html" %}
-{% block title %}Tim phim - MovieMatch{% endblock %}
-{% block content %}
-<section class="hero">
-  <p class="eyebrow">MOVIELENS RECOMMENDER</p>
-  <h1>Tim mot bo phim ban thich</h1>
-  <p>Chon mot phim de xem cac phim co mau danh gia tuong tu.</p>
-  <form class="search" method="get" action="/"
-        onsubmit="const v=(this.q.value||'').trim(); if(!v){this.q.focus(); return false;} this.querySelector('button').textContent='Dang tim...'; return true;">
-    <input name="q" value="{{ query }}" placeholder="Vi du: Toy Story" required minlength="1">
-    <button type="submit">Tim phim</button>
+    MACROS_HTML = r"""{% macro movie_card(movie, fav_ids, show_remove=false) %}
+<article class="movie-card">
+  <div class="poster-wrap">
+    <div class="poster-css">
+      <span class="poster-genre">{{ movie.genres_list[0] if movie.genres_list else 'MOVIE' }}</span>
+      <strong>{{ movie.clean_title }}</strong>
+      <span>{{ movie.year if movie.year else '' }}</span>
+    </div>
+    {% if movie.poster_url %}
+    <img class="poster-img" src="{{ movie.poster_url }}" alt="{{ movie.title }}" loading="lazy" onerror="this.remove()">
+    {% endif %}
+    <span class="rating-badge">★ {{ "%.1f"|format(movie.rating10 or 0) }}</span>
+    <button type="button" class="fav-btn {% if movie.movie_id in fav_ids %}active{% endif %}" data-fav-btn="{{ movie.movie_id }}" title="{% if movie.movie_id in fav_ids %}Đã yêu thích{% else %}Yêu thích{% endif %}">♥</button>
+    <a class="poster-overlay" href="/movie/{{ movie.movie_id }}">Xem chi tiết</a>
+  </div>
+  <div class="movie-card-body">
+    <a class="movie-title" href="/movie/{{ movie.movie_id }}" title="{{ movie.title }}">{{ movie.clean_title }}</a>
+    <div class="movie-meta">{{ movie.year or '—' }} • {{ movie.genres_list[:2]|join(' / ') or 'Chưa phân loại' }}</div>
+  </div>
+  {% if show_remove %}
+  <form method="post" action="/favorites/toggle/{{ movie.movie_id }}">
+    <input type="hidden" name="next" value="/favorites">
+    <button class="btn-remove" type="submit">Bỏ yêu thích</button>
   </form>
-  <div class="chips">
-    <span>Goi y nhanh:</span>
-    <a class="chip" href="/?q=Toy+Story">Toy Story</a>
-    <a class="chip" href="/?q=Matrix">Matrix</a>
-    <a class="chip" href="/?q=Star+Wars">Star Wars</a>
-    <a class="chip" href="/?q=Pulp+Fiction">Pulp Fiction</a>
-    <a class="chip" href="/?q=Forrest+Gump">Forrest Gump</a>
+  {% endif %}
+</article>
+{% endmacro %}
+"""
+
+    HOME_HTML = r"""{% extends "base.html" %}
+{% from "macros.html" import movie_card %}
+{% block title %}Muvi — Trang chủ{% endblock %}
+{% block content %}
+{% if slides %}
+<section class="hero-frame">
+  <div class="hero-slides">
+    {% for slide in slides %}
+    <div class="hero-slide {% if loop.first %}active{% endif %}" style="{% if slide.backdrop_url %}--hero-bg: url('{{ slide.backdrop_url }}');{% endif %}">
+      <div class="hero-content">
+        <h1 class="hero-title">{{ slide.title_main }} <span>{{ slide.title_accent }}</span></h1>
+        <p class="hero-desc">{{ slide.description }}</p>
+        <div class="hero-stats">
+          <span class="stat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.1 8.6 22 9.3 17 14.1 18.3 21 12 17.8 5.7 21 7 14.1 2 9.3 8.9 8.6 12 2"/></svg>
+            Ratings: {{ slide.rating10 }}/10
+          </span>
+          <span class="stat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            Duration: {{ slide.duration }}
+          </span>
+          <span class="stat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg>
+            Release: {{ slide.year }}
+          </span>
+        </div>
+        <div class="hero-buttons">
+          <a class="btn-primary" href="/movie/{{ slide.movie.movie_id }}">▶ WATCH MOVIE</a>
+          <a class="btn-outline" href="/movie/{{ slide.movie.movie_id }}#similar">VIEW DETAILS</a>
+        </div>
+      </div>
+      <div class="hero-art">
+        <div class="hero-portal"></div>
+        <div class="hero-poster-card">
+          <div class="hero-poster-css">{{ slide.movie.clean_title }}</div>
+          {% if slide.poster_url %}
+          <img src="{{ slide.poster_url }}" alt="{{ slide.movie.title }}" onerror="this.remove()">
+          {% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  <div class="hero-dots">
+    {% for slide in slides %}
+    <button type="button" class="hero-dot {% if loop.first %}active{% endif %}" aria-label="Slide {{ loop.index }}"></button>
+    {% endfor %}
   </div>
 </section>
-{% if query %}
-<section>
-  <h2>Ket qua cho &ldquo;{{ query }}&rdquo;</h2>
-  {% if movies %}
-    <div class="grid">
-      {% for movie in movies %}
-      <a class="card" href="/recommendations/{{ movie.movie_id }}">
-        <h3>{{ movie.title }}</h3>
-        <p>{{ movie.genres | replace('|', ' / ') }}</p>
-        <small>
-          {{ "%.2f" | format(movie.average_rating or 0) }}/5 /
-          {{ movie.rating_count or 0 }} luot
-        </small>
-      </a>
+{% endif %}
+
+<section class="section">
+  <div class="section-head">
+    <h2 class="section-title">Phim <span>mới</span></h2>
+    <a class="see-all" href="/movies?sort=year_desc">Xem tất cả →</a>
+  </div>
+  <div class="movie-grid">
+    {% for movie in new_movies %}
+      {{ movie_card(movie, fav_ids) }}
+    {% endfor %}
+  </div>
+</section>
+
+<section class="section">
+  <div class="section-head">
+    <h2 class="section-title">Phim <span>hot</span></h2>
+    <a class="see-all" href="/movies?sort=count_desc">Xem tất cả →</a>
+  </div>
+  <div class="movie-grid">
+    {% for movie in hot_movies %}
+      {{ movie_card(movie, fav_ids) }}
+    {% endfor %}
+  </div>
+</section>
+
+<section class="section">
+  <div class="section-head">
+    <h2 class="section-title">Khám phá theo <span>thể loại</span></h2>
+    <a class="see-all" href="/genres">Tất cả thể loại →</a>
+  </div>
+  <div class="genre-grid">
+    {% for g in genres %}
+    <a class="genre-card" href="/genres/{{ g.url }}">
+      <h3>{{ g.vn }}</h3>
+      <div class="raw">{{ g.name }}</div>
+      <div class="count">{{ g.count }} phim</div>
+    </a>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}
+"""
+
+    MOVIES_HTML = r"""{% extends "base.html" %}
+{% block title %}Danh sách phim — Muvi{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Danh sách <span style="color:var(--accent)">phim</span></h1>
+    <div class="page-sub">Hiển thị toàn bộ thông tin phim · {{ total }} kết quả</div>
+  </div>
+</div>
+
+<form class="filter-bar" method="get" action="/movies">
+  <input name="q" value="{{ q }}" placeholder="Tìm theo tên phim...">
+  <select name="genre">
+    <option value="">Tất cả thể loại</option>
+    {% for g in genres %}
+    <option value="{{ g.name }}" {% if g.name == selected_genre %}selected{% endif %}>{{ g.vn }} ({{ g.count }})</option>
+    {% endfor %}
+  </select>
+  <select name="sort">
+    <option value="count_desc" {% if sort == 'count_desc' %}selected{% endif %}>Nhiều lượt đánh giá</option>
+    <option value="rating_desc" {% if sort == 'rating_desc' %}selected{% endif %}>Điểm cao nhất</option>
+    <option value="year_desc" {% if sort == 'year_desc' %}selected{% endif %}>Năm mới nhất</option>
+    <option value="year_asc" {% if sort == 'year_asc' %}selected{% endif %}>Năm cũ nhất</option>
+    <option value="title_asc" {% if sort == 'title_asc' %}selected{% endif %}>Tên A → Z</option>
+    <option value="title_desc" {% if sort == 'title_desc' %}selected{% endif %}>Tên Z → A</option>
+  </select>
+  <button class="btn-primary small" type="submit">Lọc</button>
+  <a class="btn-outline small" href="/movies">Xóa lọc</a>
+</form>
+
+{% if movies %}
+<div class="data-table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Phim</th>
+        <th>Thể loại</th>
+        <th>Điểm TB</th>
+        <th>Lượt đánh giá</th>
+        <th>Tags</th>
+        <th>Liên kết</th>
+        <th>Hành động</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for m in movies %}
+      <tr>
+        <td>
+          <div class="table-title-cell">
+            <div class="mini-poster">
+              <div class="poster-css"><strong>{{ m.poster_initials }}</strong></div>
+              {% if m.poster_url %}<img src="{{ m.poster_url }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}
+            </div>
+            <div>
+              <a href="/movie/{{ m.movie_id }}">{{ m.clean_title }}</a>
+              <div class="table-sub">ID {{ m.movie_id }} · {{ m.year or 'N/A' }}</div>
+            </div>
+          </div>
+        </td>
+        <td>
+          {% for g in m.genres_list[:4] %}
+          <a class="genre-chip" href="/genres/{{ g|urlencode }}">{{ g }}</a>
+          {% endfor %}
+        </td>
+        <td>
+          <strong style="color:#ffd166">{{ "%.2f"|format(m.average_rating or 0) }}/5</strong>
+          <div class="table-sub">{{ "%.1f"|format(m.rating10 or 0) }}/10</div>
+        </td>
+        <td>{{ m.rating_count or 0 }}</td>
+        <td>
+          {% for t in m.tags[:6] %}<span class="tag-chip">{{ t }}</span>{% endfor %}
+          {% if not m.tags %}<span class="table-sub">—</span>{% endif %}
+        </td>
+        <td>
+          {% if m.imdb_id %}<a class="link-chip" href="https://www.imdb.com/title/tt{{ m.imdb_id }}/" target="_blank" rel="noopener">IMDb</a>{% endif %}
+          {% if m.tmdb_id %}<a class="link-chip" href="https://www.themoviedb.org/movie/{{ m.tmdb_id }}" target="_blank" rel="noopener">TMDB</a>{% endif %}
+          {% if not m.imdb_id and not m.tmdb_id %}<span class="table-sub">—</span>{% endif %}
+        </td>
+        <td>
+          <div class="action-btns">
+            <form method="post" action="/favorites/toggle/{{ m.movie_id }}" style="display:inline">
+              <input type="hidden" name="next" value="/movies{% if q %}?q={{ q|urlencode }}{% endif %}{% if selected_genre %}{% if q %}&{% else %}?{% endif %}genre={{ selected_genre|urlencode }}{% endif %}{% if sort %}{% if q or selected_genre %}&{% else %}?{% endif %}sort={{ sort }}{% endif %}">
+              <button type="submit" class="fav-btn table-fav {% if m.movie_id in fav_ids %}active{% endif %}" data-fav-btn="{{ m.movie_id }}" title="Yêu thích">♥</button>
+            </form>
+            <a class="btn-outline-small" href="/movie/{{ m.movie_id }}">Chi tiết</a>
+          </div>
+        </td>
+      </tr>
       {% endfor %}
-    </div>
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty-box">
+  <h2>Không tìm thấy phim</h2>
+  <p>Thử từ khóa khác hoặc xóa bộ lọc.</p>
+  <a class="btn-primary small" href="/movies">Xem tất cả phim</a>
+</div>
+{% endif %}
+
+{% if total_pages > 1 %}
+<div class="pagination">
+  <a class="page-link {% if page <= 1 %}disabled{% endif %}" href="?q={{ q|urlencode }}&genre={{ selected_genre|urlencode }}&sort={{ sort }}&page={{ page - 1 }}">‹</a>
+  {% for p in page_items %}
+    {% if p is none %}
+      <span class="page-ellipsis">…</span>
+    {% else %}
+      <a class="page-link {% if p == page %}active{% endif %}" href="?q={{ q|urlencode }}&genre={{ selected_genre|urlencode }}&sort={{ sort }}&page={{ p }}">{{ p }}</a>
+    {% endif %}
+  {% endfor %}
+  <a class="page-link {% if page >= total_pages %}disabled{% endif %}" href="?q={{ q|urlencode }}&genre={{ selected_genre|urlencode }}&sort={{ sort }}&page={{ page + 1 }}">›</a>
+</div>
+{% endif %}
+{% endblock %}
+"""
+
+    SEARCH_HTML = r"""{% extends "base.html" %}
+{% from "macros.html" import movie_card %}
+{% block title %}Tìm kiếm — Muvi{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Tìm <span style="color:var(--accent)">kiếm</span></h1>
+    <div class="page-sub">Tìm phim theo tên trong MovieLens</div>
+  </div>
+</div>
+<form class="filter-bar" method="get" action="/search">
+  <input name="q" value="{{ q }}" placeholder="Nhập tên phim, ví dụ: Matrix, Toy Story..." required>
+  <button class="btn-primary small" type="submit">Tìm phim</button>
+</form>
+
+{% if q %}
+  <div class="page-sub" style="margin-bottom:16px">Tìm thấy {{ total }} phim cho “{{ q }}”.</div>
+  {% if movies %}
+  <div class="movie-grid">
+    {% for movie in movies %}{{ movie_card(movie, fav_ids) }}{% endfor %}
+  </div>
   {% else %}
-    <p>Khong tim thay phim phu hop. Thu tim voi tu khoa khac nhu <em>Toy Story</em>, <em>Matrix</em>, <em>Star Wars</em>.</p>
+  <div class="empty-box">
+    <h2>Không có kết quả</h2>
+    <p>Thử từ khóa ngắn hơn hoặc khác.</p>
+  </div>
   {% endif %}
+{% else %}
+  <div class="empty-box" style="margin-bottom:24px">
+    <h2>Bạn muốn xem gì hôm nay?</h2>
+    <p>Nhập tên phim ở ô phía trên để bắt đầu tìm kiếm.</p>
+  </div>
+  <div class="section-head"><h2 class="section-title">Gợi ý <span>phim hot</span></h2></div>
+  <div class="movie-grid">
+    {% for movie in suggested_movies %}{{ movie_card(movie, fav_ids) }}{% endfor %}
+  </div>
+{% endif %}
+
+{% if total_pages > 1 %}
+<div class="pagination">
+  <a class="page-link {% if page <= 1 %}disabled{% endif %}" href="?q={{ q|urlencode }}&page={{ page - 1 }}">‹</a>
+  {% for p in page_items %}
+    {% if p is none %}<span class="page-ellipsis">…</span>{% else %}
+    <a class="page-link {% if p == page %}active{% endif %}" href="?q={{ q|urlencode }}&page={{ p }}">{{ p }}</a>
+    {% endif %}
+  {% endfor %}
+  <a class="page-link {% if page >= total_pages %}disabled{% endif %}" href="?q={{ q|urlencode }}&page={{ page + 1 }}">›</a>
+</div>
+{% endif %}
+{% endblock %}
+"""
+
+    GENRES_HTML = r"""{% extends "base.html" %}
+{% block title %}Thể loại — Muvi{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Sắp xếp theo <span style="color:var(--accent)">thể loại</span></h1>
+    <div class="page-sub">{{ genres|length }} thể loại từ bộ dữ liệu MovieLens</div>
+  </div>
+</div>
+<div class="genre-grid">
+  {% for g in genres %}
+  <a class="genre-card" href="/genres/{{ g.url }}">
+    <h3>{{ g.vn }}</h3>
+    <div class="raw">{{ g.name }}</div>
+    <div class="count">{{ g.count }} phim</div>
+  </a>
+  {% endfor %}
+</div>
+{% endblock %}
+"""
+
+    GENRE_DETAIL_HTML = r"""{% extends "base.html" %}
+{% from "macros.html" import movie_card %}
+{% block title %}{{ genre_vn }} — Thể loại{% endblock %}
+{% block content %}
+<a class="back-link" href="/genres">← Tất cả thể loại</a>
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Thể loại: <span style="color:var(--accent)">{{ genre_vn }}</span></h1>
+    <div class="page-sub">{{ genre }} · {{ total }} phim</div>
+  </div>
+</div>
+<form class="filter-bar" method="get">
+  <select name="sort" onchange="this.form.submit()">
+    <option value="count_desc" {% if sort == 'count_desc' %}selected{% endif %}>Nhiều lượt đánh giá</option>
+    <option value="rating_desc" {% if sort == 'rating_desc' %}selected{% endif %}>Điểm cao nhất</option>
+    <option value="year_desc" {% if sort == 'year_desc' %}selected{% endif %}>Năm mới nhất</option>
+    <option value="year_asc" {% if sort == 'year_asc' %}selected{% endif %}>Năm cũ nhất</option>
+    <option value="title_asc" {% if sort == 'title_asc' %}selected{% endif %}>Tên A → Z</option>
+    <option value="title_desc" {% if sort == 'title_desc' %}selected{% endif %}>Tên Z → A</option>
+  </select>
+  <noscript><button class="btn-primary small" type="submit">Sắp xếp</button></noscript>
+</form>
+{% if movies %}
+<div class="movie-grid">
+  {% for movie in movies %}{{ movie_card(movie, fav_ids) }}{% endfor %}
+</div>
+{% else %}
+<div class="empty-box"><h2>Chưa có phim</h2><p>Thể loại này hiện chưa có dữ liệu.</p></div>
+{% endif %}
+
+{% if total_pages > 1 %}
+<div class="pagination">
+  <a class="page-link {% if page <= 1 %}disabled{% endif %}" href="?sort={{ sort }}&page={{ page - 1 }}">‹</a>
+  {% for p in page_items %}
+    {% if p is none %}<span class="page-ellipsis">…</span>{% else %}
+    <a class="page-link {% if p == page %}active{% endif %}" href="?sort={{ sort }}&page={{ p }}">{{ p }}</a>
+    {% endif %}
+  {% endfor %}
+  <a class="page-link {% if page >= total_pages %}disabled{% endif %}" href="?sort={{ sort }}&page={{ page + 1 }}">›</a>
+</div>
+{% endif %}
+{% endblock %}
+"""
+
+    FAVORITES_HTML = r"""{% extends "base.html" %}
+{% from "macros.html" import movie_card %}
+{% block title %}Yêu thích — Muvi{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Phim <span style="color:var(--accent)">yêu thích</span></h1>
+    <div class="page-sub">Danh sách phim bạn đã lưu</div>
+  </div>
+</div>
+
+{% if not current_user %}
+<div class="empty-box">
+  <h2>Vui lòng đăng nhập</h2>
+  <p>Bạn cần đăng nhập để xem và quản lý danh sách phim yêu thích.</p>
+  <div style="display:flex; gap:10px; justify-content:center; margin-top:16px">
+    <a class="btn-primary small" href="/login?next=/favorites">ĐĂNG NHẬP</a>
+    <a class="btn-outline small" href="/register?next=/favorites">ĐĂNG KÝ</a>
+  </div>
+</div>
+{% elif movies %}
+<div class="page-sub" style="margin-bottom:16px">Bạn đã lưu {{ movies|length }} phim.</div>
+<div class="movie-grid">
+  {% for movie in movies %}
+    {{ movie_card(movie, fav_ids, true) }}
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty-box">
+  <h2>Chưa có phim yêu thích</h2>
+  <p>Hãy bấm biểu tượng ♥ trên poster phim để lưu vào đây.</p>
+  <a class="btn-primary small" href="/movies" style="margin-top:12px">Khám phá phim</a>
+</div>
+{% endif %}
+{% endblock %}
+"""
+
+    LOGIN_HTML = r"""{% extends "base.html" %}
+{% block title %}Đăng nhập — Muvi{% endblock %}
+{% block content %}
+<div class="auth-wrap">
+  <div class="auth-card">
+    <h1>Đăng nhập</h1>
+    <div class="sub">Quản lý tài khoản và danh sách phim yêu thích của bạn.</div>
+    {% if error %}<div class="form-error">{{ error }}</div>{% endif %}
+    <form method="post" action="/auth/login">
+      <input type="hidden" name="next" value="{{ next }}">
+      <div class="form-group">
+        <label>Tên đăng nhập</label>
+        <input name="username" value="{{ username }}" required autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label>Mật khẩu</label>
+        <input type="password" name="password" required autocomplete="current-password">
+      </div>
+      <button class="btn-primary wide" type="submit">ĐĂNG NHẬP</button>
+    </form>
+    <p class="auth-alt">Chưa có tài khoản? <a href="/register?next={{ next|urlencode }}">Đăng ký ngay</a></p>
+  </div>
+</div>
+{% endblock %}
+"""
+
+    REGISTER_HTML = r"""{% extends "base.html" %}
+{% block title %}Đăng ký — Muvi{% endblock %}
+{% block content %}
+<div class="auth-wrap">
+  <div class="auth-card">
+    <h1>Đăng ký</h1>
+    <div class="sub">Tạo tài khoản để lưu phim yêu thích.</div>
+    {% if error %}<div class="form-error">{{ error }}</div>{% endif %}
+    <form method="post" action="/auth/register">
+      <input type="hidden" name="next" value="{{ next }}">
+      <div class="form-group">
+        <label>Tên đăng nhập (3–30 ký tự, chữ/số/_)</label>
+        <input name="username" value="{{ username }}" required minlength="3" maxlength="30" autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label>Mật khẩu (tối thiểu 6 ký tự)</label>
+        <input type="password" name="password" required minlength="6" autocomplete="new-password">
+      </div>
+      <div class="form-group">
+        <label>Nhập lại mật khẩu</label>
+        <input type="password" name="password2" required minlength="6" autocomplete="new-password">
+      </div>
+      <button class="btn-primary wide" type="submit">TẠO TÀI KHOẢN</button>
+    </form>
+    <p class="auth-alt">Đã có tài khoản? <a href="/login?next={{ next|urlencode }}">Đăng nhập</a></p>
+  </div>
+</div>
+{% endblock %}
+"""
+
+    ACCOUNT_HTML = r"""{% extends "base.html" %}
+{% from "macros.html" import movie_card %}
+{% block title %}Tài khoản — Muvi{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Quản lý <span style="color:var(--accent)">tài khoản</span></h1>
+    <div class="page-sub">Thông tin tài khoản, phim yêu thích và bảo mật</div>
+  </div>
+</div>
+{% if msg %}<div class="form-success">{{ msg }}</div>{% endif %}
+{% if error %}<div class="form-error">{{ error }}</div>{% endif %}
+<div class="account-grid">
+  <div class="panel">
+    <h3>Thông tin tài khoản</h3>
+    <div class="info-row"><span>Tên đăng nhập</span><strong>{{ user.username }}</strong></div>
+    <div class="info-row"><span>Ngày tham gia</span><span>{{ user.created_at or '—' }}</span></div>
+    <div class="info-row"><span>Phim yêu thích</span><strong>{{ fav_count }}</strong></div>
+    <form method="post" action="/auth/logout" style="margin-top:18px">
+      <button class="btn-outline wide" type="submit">ĐĂNG XUẤT</button>
+    </form>
+  </div>
+  <div class="panel">
+    <h3>Đổi mật khẩu</h3>
+    <form method="post" action="/account/password">
+      <div class="form-group"><label>Mật khẩu hiện tại</label><input type="password" name="current_password" required></div>
+      <div class="form-group"><label>Mật khẩu mới</label><input type="password" name="new_password" required minlength="6"></div>
+      <div class="form-group"><label>Nhập lại mật khẩu mới</label><input type="password" name="new_password2" required minlength="6"></div>
+      <button class="btn-primary wide" type="submit">ĐỔI MẬT KHẨU</button>
+    </form>
+    <h3 style="margin-top:26px">Xóa tài khoản</h3>
+    <form method="post" action="/account/delete" onsubmit="return confirm('Bạn chắc chắn muốn xóa tài khoản và toàn bộ phim yêu thích?');">
+      <div class="form-group"><label>Nhập mật khẩu để xác nhận</label><input type="password" name="confirm_password" required></div>
+      <button class="btn-outline wide" type="submit" style="border-color:rgba(255,46,85,.5); color:#ff9db0">XÓA TÀI KHOẢN</button>
+    </form>
+  </div>
+</div>
+{% if fav_movies %}
+<section class="section">
+  <div class="section-head">
+    <h2 class="section-title">Phim yêu thích <span>gần đây</span></h2>
+    <a class="see-all" href="/favorites">Xem tất cả →</a>
+  </div>
+  <div class="movie-grid">
+    {% for movie in fav_movies %}{{ movie_card(movie, fav_ids) }}{% endfor %}
+  </div>
 </section>
 {% endif %}
 {% endblock %}
 """
 
-    RECOMMENDATIONS_HTML = """{% extends "base.html" %}
-{% block title %}Goi y cho {{ movie.title }}{% endblock %}
+    DETAIL_HTML = r"""{% extends "base.html" %}
+{% block title %}{{ movie.clean_title }} — Muvi{% endblock %}
 {% block content %}
-<a class="back" href="/">&larr; Tim phim khac</a>
-<section class="selected">
-  <p class="eyebrow">PHIM DA CHON</p>
-  <h1>{{ movie.title }}</h1>
-  <p>{{ movie.genres | replace('|', ' / ') }}</p>
-  {% if movie.tags %}
-  <div class="tags">
-    {% for tag in movie.tags[:10] %}<span class="tag">{{ tag }}</span>{% endfor %}
+<a class="back-link" href="/movies">← Danh sách phim</a>
+<div class="detail-header">
+  <div class="detail-poster">
+    <div class="poster-css">
+      <span class="poster-genre">{{ movie.genres_list[0] if movie.genres_list else 'MOVIE' }}</span>
+      <strong>{{ movie.clean_title }}</strong>
+      <span>{{ movie.year if movie.year else '' }}</span>
+    </div>
+    {% if movie.poster_url %}<img src="{{ movie.poster_url }}" alt="{{ movie.title }}" onerror="this.remove()">{% endif %}
   </div>
-  {% endif %}
-  <small>
-    {{ "%.2f" | format(movie.average_rating or 0) }}/5 /
-    {{ movie.rating_count or 0 }} luot danh gia
-  </small>
-  {% if movie.imdb_id %}
-  <br><a class="imdb" href="https://www.imdb.com/title/tt{{ movie.imdb_id }}/" target="_blank" rel="noopener">View on IMDb &rarr;</a>
-  {% endif %}
-</section>
-<h2>Phim tuong tu</h2>
-{% if recommendations %}
-  <div class="grid">
+  <div class="detail-info">
+    <h1>{{ movie.clean_title }}</h1>
+    <div class="detail-meta-row">
+      <span class="detail-rating">★ {{ "%.2f"|format(movie.average_rating or 0) }}/5 · {{ "%.1f"|format(movie.rating10 or 0) }}/10</span>
+      <span>{{ movie.rating_count or 0 }} lượt đánh giá</span>
+      <span>{{ movie.year or 'N/A' }}</span>
+      <span>{{ movie.duration_label }}</span>
+    </div>
+    <div class="detail-tags">
+      {% for g in movie.genres_list %}
+      <a class="genre-chip" href="/genres/{{ g|urlencode }}">{{ g }}</a>
+      {% endfor %}
+      {% for t in movie.tags[:15] %}<span class="tag-chip">{{ t }}</span>{% endfor %}
+    </div>
+    <p class="detail-synopsis">{{ movie.synopsis }}</p>
+    <div class="detail-actions">
+      <form method="post" action="/favorites/toggle/{{ movie.movie_id }}">
+        <input type="hidden" name="next" value="/movie/{{ movie.movie_id }}">
+        <button type="submit" class="fav-btn detail-fav-btn {% if movie.movie_id in fav_ids %}active{% endif %}" data-fav-btn="{{ movie.movie_id }}">
+          ♥ {% if movie.movie_id in fav_ids %}Đã yêu thích{% else %}Yêu thích{% endif %}
+        </button>
+      </form>
+      {% if movie.imdb_id %}
+      <a class="btn-outline small" href="https://www.imdb.com/title/tt{{ movie.imdb_id }}/" target="_blank" rel="noopener">IMDb ↗</a>
+      {% endif %}
+      {% if movie.tmdb_id %}
+      <a class="btn-outline small" href="https://www.themoviedb.org/movie/{{ movie.tmdb_id }}" target="_blank" rel="noopener">TMDB ↗</a>
+      {% endif %}
+      <a class="btn-primary small" href="#similar">Phim tương tự ↓</a>
+    </div>
+  </div>
+</div>
+
+<section class="section" id="similar">
+  <div class="section-head">
+    <h2 class="section-title">Phim <span>tương tự</span></h2>
+    <a class="see-all" href="/movies">Xem thêm →</a>
+  </div>
+  {% if recommendations %}
+  <div class="movie-grid">
     {% for item in recommendations %}
-    <article class="card">
-      <span class="rank">#{{ item.rank }}</span>
-      <h3>{{ item.title }}</h3>
-      <p>{{ item.genres | replace('|', ' / ') }}</p>
-      {% if item.tags %}
-      <div class="tags">
-        {% for tag in item.tags[:6] %}<span class="tag">{{ tag }}</span>{% endfor %}
+    <article class="movie-card">
+      <div class="poster-wrap">
+        <div class="poster-css">
+          <span class="poster-genre">#{{ item.rank }} · {{ item.genres_list[0] if item.genres_list else 'MOVIE' }}</span>
+          <strong>{{ item.clean_title }}</strong>
+          <span>{{ item.year if item.year else '' }}</span>
+        </div>
+        {% if item.poster_url %}
+        <img class="poster-img" src="{{ item.poster_url }}" alt="{{ item.title }}" loading="lazy" onerror="this.remove()">
+        {% endif %}
+        <span class="rating-badge">★ {{ "%.1f"|format(item.rating10 or 0) }}</span>
+        <button type="button" class="fav-btn {% if item.movie_id in fav_ids %}active{% endif %}" data-fav-btn="{{ item.movie_id }}" title="Yêu thích">♥</button>
+        <a class="poster-overlay" href="/movie/{{ item.movie_id }}">Xem chi tiết</a>
       </div>
-      {% endif %}
-      <small>
-        Tuong dong {{ "%.3f" | format(item.similarity or 0) }} /
-        {{ item.common_raters or 0 }} nguoi danh gia chung /
-        {{ "%.2f" | format(item.average_rating or 0) }}/5
-      </small>
-      {% if item.imdb_id %}
-      <br><a class="imdb" href="https://www.imdb.com/title/tt{{ item.imdb_id }}/" target="_blank" rel="noopener">IMDb &rarr;</a>
-      {% endif %}
+      <div class="movie-card-body">
+        <a class="movie-title" href="/movie/{{ item.movie_id }}" title="{{ item.title }}">{{ item.clean_title }}</a>
+        <div class="movie-meta">{{ item.year or '—' }} • {{ item.genres_list[:2]|join(' / ') or 'Chưa phân loại' }}</div>
+        <div class="sim-meta">Tương đồng {{ "%.3f"|format(item.similarity or 0) }} · {{ item.common_raters or 0 }} người chấm chung</div>
+      </div>
     </article>
     {% endfor %}
   </div>
-{% else %}
-  <p>Phim nay chua co du du lieu de tao goi y dang tin cay.</p>
-{% endif %}
+  {% else %}
+  <div class="empty-box">
+    <h2>Chưa có phim tương tự</h2>
+    <p>Phim này chưa đủ dữ liệu đánh giá để tạo gợi ý đáng tin cậy.</p>
+  </div>
+  {% endif %}
+</section>
 {% endblock %}
 """
 
-    env = Environment(
+    NOT_FOUND_HTML = r"""{% extends "base.html" %}
+{% block title %}Không tìm thấy — Muvi{% endblock %}
+{% block content %}
+<div class="empty-box" style="margin-top:40px">
+  <h2>Không tìm thấy phim</h2>
+  <p>{{ message or 'Phim bạn yêu cầu không tồn tại.' }}</p>
+  <a class="btn-primary small" href="/" style="margin-top:14px">Về trang chủ</a>
+</div>
+{% endblock %}
+"""
+
+    templates = Environment(
         loader=DictLoader({
             "base.html": BASE_HTML,
-            "index.html": INDEX_HTML,
-            "recommendations.html": RECOMMENDATIONS_HTML,
+            "macros.html": MACROS_HTML,
+            "home.html": HOME_HTML,
+            "movies.html": MOVIES_HTML,
+            "search.html": SEARCH_HTML,
+            "genres.html": GENRES_HTML,
+            "genre_detail.html": GENRE_DETAIL_HTML,
+            "favorites.html": FAVORITES_HTML,
+            "login.html": LOGIN_HTML,
+            "register.html": REGISTER_HTML,
+            "account.html": ACCOUNT_HTML,
+            "detail.html": DETAIL_HTML,
+            "404.html": NOT_FOUND_HTML,
         }),
         autoescape=True,
     )
 
-    def fetch_tags(db, movie_ids: list[int]) -> dict[int, list[str]]:
-        if not movie_ids:
-            return {}
-        stmt = GET_TAGS_FOR_MOVIES.bindparams(
-            bindparam("movie_ids", expanding=True)
+    def render_page(request: Request, db, template_name: str, **ctx):
+        user = get_current_user(request, db)
+        fav_ids = get_favorite_ids(db, user) if user else set()
+        nav_genres = get_genres_cached(db)[:10]
+        header_q = (
+            request.query_params.get("q", "")
+            if request.url.path.startswith("/search") else ""
         )
-        rows = db.execute(stmt, {"movie_ids": movie_ids}).mappings().all()
-        result: dict[int, list[str]] = {}
-        for row in rows:
-            result.setdefault(int(row["movie_id"]), []).append(row["tag"])
-        return result
+        ctx.update({
+            "current_user": user,
+            "fav_ids": fav_ids,
+            "fav_count": len(fav_ids),
+            "nav_genres": nav_genres,
+            "header_q": header_q,
+            "request": request,
+        })
+        return templates.get_template(template_name).render(**ctx)
+
+    def build_home_slides(db) -> list[dict]:
+        priority_ids = [122912, 2571, 58559, 79132, 109487, 296, 858, 260, 1]
+        picked = get_movies_by_ids_service(db, priority_ids)[:4]
+        picked_ids = {int(m["movie_id"]) for m in picked}
+        if len(picked) < 4:
+            hot, _ = list_movies_service(db, "", "", "count_desc", 1, 12)
+            for m in hot:
+                if int(m["movie_id"]) not in picked_ids:
+                    picked.append(m)
+                    picked_ids.add(int(m["movie_id"]))
+                if len(picked) >= 4:
+                    break
+        slides = []
+        for m in picked[:4]:
+            main_title, accent_title = split_hero_title(m["title"])
+            slides.append({
+                "movie": m,
+                "title_main": main_title,
+                "title_accent": accent_title,
+                "description": m["synopsis"],
+                "rating10": f"{m['rating10']:.1f}" if m["average_rating"] > 0 else "N/A",
+                "duration": m["duration_label"],
+                "year": m["year"] if m["year"] else "N/A",
+                "poster_url": m["poster_url"],
+                "backdrop_url": m["backdrop_url"],
+            })
+        return slides
 
     app = FastAPI(
-        title="MovieMatch",
-        description=(
-            "He thong goi y phim MovieLens theo "
-            "item-item collaborative filtering."
-        ),
-        version="1.0.0",
+        title="MovieMatch — Muvi",
+        description="MovieLens item-item collaborative filtering · FastAPI + PostgreSQL",
+        version="2.0.0",
     )
 
+    # ------------------------------------------------------------------
+    # PAGE ROUTES
+    # ------------------------------------------------------------------
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-    def home(
-        q: str = Query(default="", max_length=100),
+    def home_page(request: Request, db=Depends(get_db)):
+        slides = build_home_slides(db)
+        hot_movies, _ = list_movies_service(
+            db, "", "", "count_desc", 1, 12
+        )
+        new_movies, _ = list_movies_service(
+            db, "", "", "year_desc", 1, 12
+        )
+        genres = get_genres_cached(db)[:8]
+        return HTMLResponse(render_page(
+            request, db, "home.html",
+            slides=slides, hot_movies=hot_movies,
+            new_movies=new_movies, genres=genres,
+        ))
+
+    @app.get("/movies", response_class=HTMLResponse, include_in_schema=False)
+    def movies_page(
+        request: Request,
+        q: str = "",
+        genre: str = "",
+        sort: str = "count_desc",
+        page: int = Query(1, ge=1),
         db=Depends(get_db),
     ):
+        page_size = 24
+        items, total = list_movies_service(db, q, genre, sort, page, page_size)
+        total_pages = max(1, math.ceil(total / page_size))
+        return HTMLResponse(render_page(
+            request, db, "movies.html",
+            movies=items, total=total, page=page, total_pages=total_pages,
+            page_items=pagination_pages(page, total_pages),
+            q=q, selected_genre=genre, sort=sort,
+            genres=get_genres_cached(db),
+        ))
+
+    @app.get("/search", response_class=HTMLResponse, include_in_schema=False)
+    def search_page(
+        request: Request,
+        q: str = "",
+        page: int = Query(1, ge=1),
+        db=Depends(get_db),
+    ):
+        page_size = 24
+        q_clean = q.strip()
+        items, total = ([], 0)
+        if q_clean:
+            items, total = list_movies_service(
+                db, q_clean, "", "count_desc", page, page_size
+            )
+        total_pages = max(1, math.ceil(total / page_size)) if total else 1
+        suggested = []
+        if not q_clean:
+            suggested, _ = list_movies_service(
+                db, "", "", "count_desc", 1, 12
+            )
+        return HTMLResponse(render_page(
+            request, db, "search.html",
+            q=q_clean, movies=items, total=total, page=page,
+            total_pages=total_pages,
+            page_items=pagination_pages(page, total_pages),
+            suggested_movies=suggested,
+        ))
+
+    @app.get("/genres", response_class=HTMLResponse, include_in_schema=False)
+    def genres_page(request: Request, db=Depends(get_db)):
+        return HTMLResponse(render_page(
+            request, db, "genres.html", genres=get_genres_cached(db)
+        ))
+
+    @app.get("/genres/{genre:path}", response_class=HTMLResponse, include_in_schema=False)
+    def genre_detail_page(
+        request: Request,
+        genre: str,
+        sort: str = "count_desc",
+        page: int = Query(1, ge=1),
+        db=Depends(get_db),
+    ):
+        page_size = 24
+        items, total = list_movies_service(db, "", genre, sort, page, page_size)
+        total_pages = max(1, math.ceil(total / page_size))
+        return HTMLResponse(render_page(
+            request, db, "genre_detail.html",
+            movies=items, total=total, page=page,
+            total_pages=total_pages,
+            page_items=pagination_pages(page, total_pages),
+            genre=genre, genre_vn=GENRE_VN.get(genre, genre),
+            sort=sort, genres=get_genres_cached(db),
+        ))
+
+    @app.get("/favorites", response_class=HTMLResponse, include_in_schema=False)
+    def favorites_page(request: Request, db=Depends(get_db)):
+        user = get_current_user(request, db)
         movies = []
-        clean_query = q.strip()
-        if clean_query:
-            try:
-                rows = db.execute(
-                    SEARCH_MOVIES,
-                    {"pattern": f"%{clean_query}%", "limit": 20},
-                ).mappings().all()
-                movies = [normalize_movie_row(row) for row in rows]
-                if not movies and fallback["movies"]:
-                    movies = fallback_search(clean_query, 20)
-            except Exception as exc:
-                print(f"[MovieMatch] WARN: search fell back to local data: {exc}")
-                movies = fallback_search(clean_query, 20)
+        if user:
+            ids = get_favorite_ids_ordered(db, user)
+            movies = get_movies_by_ids_service(db, ids)
+        return HTMLResponse(render_page(
+            request, db, "favorites.html", movies=movies
+        ))
 
-        html = env.get_template("index.html").render(
-            query=clean_query,
-            movies=movies,
-        )
-        return HTMLResponse(html)
+    @app.get("/login", response_class=HTMLResponse, include_in_schema=False)
+    def login_page(
+        request: Request, next: str = "/", db=Depends(get_db)
+    ):
+        if get_current_user(request, db):
+            return RedirectResponse("/account", status_code=303)
+        return HTMLResponse(render_page(
+            request, db, "login.html",
+            next=safe_next(next), error=None, username="",
+        ))
 
-    @app.get(
-        "/recommendations/{movie_id}",
-        response_class=HTMLResponse,
-        include_in_schema=False,
-    )
-    def recommendation_page(
-        movie_id: int,
+    @app.get("/register", response_class=HTMLResponse, include_in_schema=False)
+    def register_page(
+        request: Request, next: str = "/", db=Depends(get_db)
+    ):
+        if get_current_user(request, db):
+            return RedirectResponse("/account", status_code=303)
+        return HTMLResponse(render_page(
+            request, db, "register.html",
+            next=safe_next(next), error=None, username="",
+        ))
+
+    @app.get("/account", response_class=HTMLResponse, include_in_schema=False)
+    def account_page(
+        request: Request,
+        msg: str = "",
+        error: str = "",
         db=Depends(get_db),
     ):
-        try:
-            movie = db.execute(
-                GET_MOVIE, {"movie_id": movie_id}
-            ).mappings().first()
-            if movie is None:
-                raise HTTPException(
-                    status_code=404, detail="Khong tim thay phim."
-                )
+        user = get_current_user(request, db)
+        if not user:
+            return RedirectResponse("/login?next=/account", status_code=303)
+        fav_ids = get_favorite_ids_ordered(db, user)
+        fav_movies = get_movies_by_ids_service(db, fav_ids[:6])
+        return HTMLResponse(render_page(
+            request, db, "account.html",
+            user=user, fav_count=len(fav_ids),
+            fav_movies=fav_movies, msg=msg, error=error,
+        ))
 
-            recommendations = [
-                normalize_movie_row(row)
-                for row in db.execute(
-                    GET_SIMILAR_MOVIES,
-                    {"movie_id": movie_id, "limit": 20},
-                ).mappings().all()
-            ]
+    @app.get("/movie/{movie_id}", response_class=HTMLResponse, include_in_schema=False)
+    @app.get("/recommendations/{movie_id}", response_class=HTMLResponse, include_in_schema=False)
+    def movie_detail_page(
+        request: Request, movie_id: int, db=Depends(get_db)
+    ):
+        movie = get_movie_service(db, movie_id)
+        if not movie:
+            return HTMLResponse(
+                render_page(
+                    request, db, "404.html",
+                    message=f"Không tìm thấy phim ID {movie_id}.",
+                ),
+                status_code=404,
+            )
+        similar = get_similar_service(db, movie_id, 20)
+        return HTMLResponse(render_page(
+            request, db, "detail.html",
+            movie=movie, recommendations=similar,
+        ))
 
-            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
-            tags_map = fetch_tags(db, all_ids)
-
-            movie_dict = normalize_movie_row(movie)
-            movie_dict["tags"] = tags_map.get(movie_id, [])
-            for rec in recommendations:
-                rec["tags"] = tags_map.get(rec["movie_id"], [])
-        except HTTPException:
-            raise
-        except Exception as exc:
-            print(f"[MovieMatch] WARN: recommendations fell back to local data: {exc}")
-            movie_dict = fallback_get_movie(movie_id)
-            if movie_dict is None:
-                raise HTTPException(
-                    status_code=404, detail="Khong tim thay phim."
-                )
-            recommendations = fallback_get_similar(movie_id, 20)
-            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
-            tags_map = fallback_fetch_tags(all_ids)
-            movie_dict["tags"] = tags_map.get(movie_id, [])
-            for rec in recommendations:
-                rec["tags"] = tags_map.get(rec["movie_id"], [])
-
-        html = env.get_template("recommendations.html").render(
-            movie=movie_dict,
-            recommendations=recommendations,
+    # ------------------------------------------------------------------
+    # AUTH ROUTES
+    # ------------------------------------------------------------------
+    @app.post("/auth/login", include_in_schema=False)
+    def auth_login(
+        request: Request,
+        username: str = Form(...),
+        password: str = Form(...),
+        next: str = Form("/"),
+        db=Depends(get_db),
+    ):
+        dest = safe_next(next)
+        user = authenticate_user(db, username, password)
+        if not user:
+            return HTMLResponse(render_page(
+                request, db, "login.html",
+                next=dest, error="Sai tên đăng nhập hoặc mật khẩu.",
+                username=username,
+            ))
+        token = make_session_token(user["user_id"], user["username"])
+        resp = RedirectResponse(dest, status_code=303)
+        resp.set_cookie(
+            "mm_session", token, httponly=True, samesite="lax",
+            max_age=60 * 60 * 24 * 30, path="/",
         )
-        return HTMLResponse(html)
+        return resp
 
+    @app.post("/auth/register", include_in_schema=False)
+    def auth_register(
+        request: Request,
+        username: str = Form(...),
+        password: str = Form(...),
+        password2: str = Form(...),
+        next: str = Form("/"),
+        db=Depends(get_db),
+    ):
+        dest = safe_next(next)
+        uname = username.strip()
+        err = None
+        if not re.fullmatch(r"[A-Za-z0-9_]{3,30}", uname):
+            err = "Tên đăng nhập phải 3–30 ký tự, chỉ gồm chữ, số hoặc dấu _."
+        elif len(password) < 6:
+            err = "Mật khẩu phải có ít nhất 6 ký tự."
+        elif password != password2:
+            err = "Mật khẩu nhập lại không khớp."
+        if err:
+            return HTMLResponse(render_page(
+                request, db, "register.html",
+                next=dest, error=err, username=username,
+            ))
+        user, err2 = create_user_account(db, uname, password)
+        if err2:
+            return HTMLResponse(render_page(
+                request, db, "register.html",
+                next=dest, error=err2, username=username,
+            ))
+        token = make_session_token(user["user_id"], user["username"])
+        resp = RedirectResponse(dest, status_code=303)
+        resp.set_cookie(
+            "mm_session", token, httponly=True, samesite="lax",
+            max_age=60 * 60 * 24 * 30, path="/",
+        )
+        return resp
+
+    @app.post("/auth/logout", include_in_schema=False)
+    def auth_logout():
+        resp = RedirectResponse("/", status_code=303)
+        resp.delete_cookie("mm_session", path="/")
+        return resp
+
+    @app.get("/logout", include_in_schema=False)
+    def logout_get():
+        resp = RedirectResponse("/", status_code=303)
+        resp.delete_cookie("mm_session", path="/")
+        return resp
+
+    @app.post("/account/password", include_in_schema=False)
+    def account_change_password(
+        request: Request,
+        current_password: str = Form(...),
+        new_password: str = Form(...),
+        new_password2: str = Form(...),
+        db=Depends(get_db),
+    ):
+        user = get_current_user(request, db)
+        if not user:
+            return RedirectResponse("/login?next=/account", status_code=303)
+        err = None
+        if new_password != new_password2:
+            err = "Mật khẩu xác nhận không khớp."
+        elif len(new_password) < 6:
+            err = "Mật khẩu mới phải có ít nhất 6 ký tự."
+        else:
+            err = change_password_service(
+                db, user, current_password, new_password
+            )
+        if err:
+            fav_ids = get_favorite_ids_ordered(db, user)
+            return HTMLResponse(render_page(
+                request, db, "account.html",
+                user=user, fav_count=len(fav_ids),
+                fav_movies=get_movies_by_ids_service(db, fav_ids[:6]),
+                msg="", error=err,
+            ))
+        return RedirectResponse(
+            "/account?msg=" + quote("Đổi mật khẩu thành công."),
+            status_code=303,
+        )
+
+    @app.post("/account/delete", include_in_schema=False)
+    def account_delete(
+        request: Request,
+        confirm_password: str = Form(...),
+        db=Depends(get_db),
+    ):
+        user = get_current_user(request, db)
+        if not user:
+            return RedirectResponse("/login?next=/account", status_code=303)
+        err = delete_account_service(db, user, confirm_password)
+        if err:
+            fav_ids = get_favorite_ids_ordered(db, user)
+            return HTMLResponse(render_page(
+                request, db, "account.html",
+                user=user, fav_count=len(fav_ids),
+                fav_movies=get_movies_by_ids_service(db, fav_ids[:6]),
+                msg="", error=err,
+            ))
+        resp = RedirectResponse("/", status_code=303)
+        resp.delete_cookie("mm_session", path="/")
+        return resp
+
+    # ------------------------------------------------------------------
+    # FAVORITE FORM ROUTE
+    # ------------------------------------------------------------------
+    @app.post("/favorites/toggle/{movie_id}", include_in_schema=False)
+    def toggle_favorite_form(
+        movie_id: int,
+        request: Request,
+        next: str = Form("/favorites"),
+        db=Depends(get_db),
+    ):
+        user = get_current_user(request, db)
+        if not user:
+            return RedirectResponse(
+                "/login?next=" + quote(f"/movie/{movie_id}", safe="/"),
+                status_code=303,
+            )
+        movie = get_movie_service(db, movie_id)
+        if not movie:
+            return HTMLResponse(
+                render_page(
+                    request, db, "404.html",
+                    message="Không tìm thấy phim.",
+                ),
+                status_code=404,
+            )
+        toggle_favorite_service(db, user, movie_id)
+        return RedirectResponse(safe_next(next), status_code=303)
+
+    # ------------------------------------------------------------------
+    # JSON API
+    # ------------------------------------------------------------------
     @app.get("/api/movies", tags=["Movies"])
-    def search_movies_api(
-        q: str = Query(min_length=1, max_length=100),
-        limit: int = Query(default=10, ge=1, le=50),
+    def api_search_movies(
+        q: str = "",
+        genre: str = "",
+        sort: str = "count_desc",
+        page: int = Query(1, ge=1),
+        limit: int = Query(20, ge=1, le=100),
         db=Depends(get_db),
     ):
-        try:
-            rows = db.execute(
-                SEARCH_MOVIES,
-                {"pattern": f"%{q.strip()}%", "limit": limit},
-            ).mappings().all()
-            return [normalize_movie_row(row) for row in rows]
-        except Exception:
-            return fallback_search(q, limit)
-
-    @app.get(
-        "/api/movies/{movie_id}/similar",
-        tags=["Recommendations"],
-    )
-    def similar_movies_api(
-        movie_id: int,
-        limit: int = Query(default=20, ge=1, le=20),
-        db=Depends(get_db),
-    ):
-        try:
-            movie = db.execute(
-                GET_MOVIE, {"movie_id": movie_id}
-            ).mappings().first()
-            if movie is None:
-                raise HTTPException(
-                    status_code=404, detail="Khong tim thay phim."
-                )
-
-            recommendations = [
-                normalize_movie_row(row)
-                for row in db.execute(
-                    GET_SIMILAR_MOVIES,
-                    {"movie_id": movie_id, "limit": limit},
-                ).mappings().all()
-            ]
-
-            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
-            tags_map = fetch_tags(db, all_ids)
-
-            movie_dict = normalize_movie_row(movie)
-            movie_dict["tags"] = tags_map.get(movie_id, [])
-            for rec in recommendations:
-                rec["tags"] = tags_map.get(rec["movie_id"], [])
-        except HTTPException:
-            raise
-        except Exception:
-            movie_dict = fallback_get_movie(movie_id)
-            if movie_dict is None:
-                raise HTTPException(
-                    status_code=404, detail="Khong tim thay phim."
-                )
-            recommendations = fallback_get_similar(movie_id, limit)
-            all_ids = [movie_id] + [r["movie_id"] for r in recommendations]
-            tags_map = fallback_fetch_tags(all_ids)
-            movie_dict["tags"] = tags_map.get(movie_id, [])
-            for rec in recommendations:
-                rec["tags"] = tags_map.get(rec["movie_id"], [])
-
+        items, total = list_movies_service(db, q, genre, sort, page, limit)
         return {
-            "movie": movie_dict,
-            "recommendations": recommendations,
+            "total": total, "page": page,
+            "page_size": limit, "items": items,
+        }
+
+    @app.get("/api/movies/{movie_id}", tags=["Movies"])
+    def api_get_movie(movie_id: int, db=Depends(get_db)):
+        movie = get_movie_service(db, movie_id)
+        if not movie:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phim.")
+        return movie
+
+    @app.get("/api/movies/{movie_id}/similar", tags=["Recommendations"])
+    def api_similar_movies(
+        movie_id: int,
+        limit: int = Query(20, ge=1, le=20),
+        db=Depends(get_db),
+    ):
+        movie = get_movie_service(db, movie_id)
+        if not movie:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phim.")
+        return {
+            "movie": movie,
+            "recommendations": get_similar_service(db, movie_id, limit),
+        }
+
+    @app.get("/api/genres", tags=["Movies"])
+    def api_genres(db=Depends(get_db)):
+        return {"genres": get_genres_cached(db)}
+
+    @app.get("/api/favorites", tags=["Favorites"])
+    def api_favorites(request: Request, db=Depends(get_db)):
+        user = get_current_user(request, db)
+        if not user:
+            return JSONResponse({"detail": "login_required"}, status_code=401)
+        ids = get_favorite_ids_ordered(db, user)
+        items = get_movies_by_ids_service(db, ids)
+        return {"count": len(items), "items": items}
+
+    @app.post("/api/favorites/toggle/{movie_id}", tags=["Favorites"])
+    def api_toggle_favorite(
+        movie_id: int, request: Request, db=Depends(get_db)
+    ):
+        user = get_current_user(request, db)
+        if not user:
+            return JSONResponse({"detail": "login_required"}, status_code=401)
+        movie = get_movie_service(db, movie_id)
+        if not movie:
+            return JSONResponse(
+                {"detail": "Không tìm thấy phim."}, status_code=404
+            )
+        favorited, count = toggle_favorite_service(db, user, movie_id)
+        return {
+            "movie_id": int(movie_id),
+            "favorited": favorited,
+            "count": count,
         }
 
     @app.get("/health", include_in_schema=False)
@@ -1380,22 +3481,32 @@ def create_app():
         try:
             db.execute(text("SELECT 1"))
             tables = {}
-            for t in ("movies", "movie_links", "movie_tags", "movie_similarities"):
+            for t in (
+                "movies", "movie_links", "movie_tags",
+                "movie_similarities", "app_users", "user_favorites",
+            ):
                 tables[t] = db.execute(
                     text(f"SELECT COUNT(*) FROM {t}")
                 ).scalar()
+            if tables.get("movies", 0) and not RUNTIME["db_ready"]:
+                RUNTIME["db_ready"] = True
+            if tables.get("movie_similarities", 0):
+                RUNTIME["db_similarities_ready"] = True
             return {
                 "status": "ok",
                 "database": "connected",
+                "db_ready": RUNTIME["db_ready"],
+                "db_similarities_ready": RUNTIME["db_similarities_ready"],
                 "tables": tables,
             }
         except Exception as exc:
+            store = RUNTIME["store"] or {}
             return {
                 "status": "error",
                 "database": "error",
                 "detail": str(exc),
-                "fallback_movies": len(fallback["movies"]),
-                "fallback_similarities": len(fallback["similarities"]),
+                "fallback_movies": len(store.get("movies", {})),
+                "fallback_similarities": len(store.get("similarities", {})),
             }
 
     return app
@@ -1405,7 +3516,10 @@ def create_app():
 # MODULE-LEVEL ASGI APP
 # ============================================================================
 
-app = create_app()
+if len(sys.argv) > 1 and sys.argv[1] in ("build", "load", "setup", "help"):
+    app = None
+else:
+    app = create_app()
 
 
 # ============================================================================
@@ -1426,11 +3540,11 @@ def main() -> None:
         print_setup_help()
     elif cmd == "serve":
         import uvicorn
-        app = create_app()
-        print("MovieMatch running at http://localhost:8000")
-        print("API docs at        http://localhost:8000/docs")
-        print(f"Database URL:      {DATABASE_URL}")
-        uvicorn.run(app, host="0.0.0.0", port=8000)
+        asgi_app = app if app is not None else create_app()
+        print("Muvi / MovieMatch running at http://localhost:8000")
+        print("API docs at               http://localhost:8000/docs")
+        print(f"Database URL:             {DATABASE_URL}")
+        uvicorn.run(asgi_app, host="0.0.0.0", port=8000)
     else:
         print(__doc__)
         sys.exit(1)
