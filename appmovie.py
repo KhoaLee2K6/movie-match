@@ -20,7 +20,7 @@ Data layout:
 SETUP — LINUX / MACOS (bash / zsh)
 ================================================================================
     createdb moviematch
-    export DATABASE_URL='postgresql+psycopg://postgres:postgres@localhost:5432/moviematch'
+    export DATABASE_URL='postgresql://moviematch_htgl_user:rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl'
     python moviematch.py build
     python moviematch.py load
     python moviematch.py serve
@@ -29,7 +29,7 @@ SETUP — LINUX / MACOS (bash / zsh)
 SETUP — WINDOWS POWERSHELL
 ================================================================================
     createdb moviematch
-    $env:DATABASE_URL = 'postgresql+psycopg://postgres:postgres@localhost:5432/moviematch'
+    $env:DATABASE_URL = 'postgresql://moviematch_htgl_user:rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl'
     python moviematch.py build
     python moviematch.py load
     python moviematch.py serve
@@ -38,7 +38,7 @@ SETUP — WINDOWS POWERSHELL
 SETUP — WINDOWS CMD (Command Prompt)
 ================================================================================
     createdb moviematch
-    set DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/moviematch
+    set DATABASE_URL=postgresql://moviematch_htgl_user:rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl
     python moviematch.py build
     python moviematch.py load
     python moviematch.py serve
