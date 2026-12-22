@@ -1,5 +1,5 @@
 """
-MovieMatch — single-file complete application (fixed version).
+MovieMatch — single-file complete application (no banner version).
 
 Commands:
     python moviematch.py build    # build data CSVs from MovieLens
@@ -24,12 +24,9 @@ import sys
 from pathlib import Path
 
 # ============================================================================
-# ENV LOADING — DO NOT poison Render environment
+# ENV LOADING
 # ============================================================================
 
-# Only load .env for local development.
-# On Render, environment variables are injected directly by the platform,
-# and any .env file accidentally committed would override the real DB URL.
 if not os.getenv("RENDER"):
     try:
         from dotenv import load_dotenv
@@ -66,9 +63,6 @@ DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
 )
 
-# TEMPORARY fallback used ONLY on Render when DATABASE_URL env var is not set.
-# WARNING: contains credentials — remove before making the repository public.
-# Preferred: set DATABASE_URL in Render Dashboard → Web Service → Environment.
 RENDER_DATABASE_URL_FALLBACK = (
     "postgresql+psycopg://moviematch_htgl_user:"
     "rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@"
@@ -90,7 +84,7 @@ def resolve_database_url() -> str:
         return normalize_database_url(env_url)
     if os.getenv("RENDER"):
         print("[MovieMatch] WARN: DATABASE_URL not set on Render; "
-              "using embedded Render PostgreSQL URL (temporary).")
+              "using embedded Render PostgreSQL URL.")
         return normalize_database_url(RENDER_DATABASE_URL_FALLBACK)
     return normalize_database_url(DEFAULT_DATABASE_URL)
 
@@ -453,14 +447,15 @@ def print_setup_help() -> None:
 
 
 # ============================================================================
-# FALLBACK STORE — loads from ready CSVs, source CSVs, or demo data
+# FALLBACK STORE — reads ready CSVs or source CSVs into RAM
+# Used silently so UI never 500s when PostgreSQL is unavailable or empty.
 # ============================================================================
 
 def build_fallback_store() -> dict:
     """Load data into memory from (in priority order):
-        1. *_ready.csv (fast, pre-computed, includes similarities)
-        2. Source MovieLens CSVs (movies.csv / ratings.csv / links.csv / tags.csv)
-        3. Built-in demo set (15 movies)
+        1. *_ready.csv (pre-computed)
+        2. Source MovieLens CSVs (movies/ratings/links/tags)
+        3. Built-in demo set (last resort)
     """
     import csv
 
@@ -469,9 +464,6 @@ def build_fallback_store() -> dict:
     tags_by_id: dict[int, list[str]] = {}
     similar_by_id: dict[int, list[dict]] = {}
 
-    # ------------------------------------------------------------------
-    # Phase 1 — load *_ready.csv files (preferred)
-    # ------------------------------------------------------------------
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -541,9 +533,6 @@ def build_fallback_store() -> dict:
     except Exception as exc:
         print(f"[MovieMatch] WARN: ready-CSV fallback load failed: {exc}")
 
-    # ------------------------------------------------------------------
-    # Phase 2 — fall back to source CSVs (movies/ratings/links/tags)
-    # ------------------------------------------------------------------
     if not movies_by_id and MOVIES_SOURCE.exists():
         try:
             with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
@@ -560,7 +549,6 @@ def build_fallback_store() -> dict:
                         "rating_count": 0,
                     }
 
-            # Compute rating stats from ratings.csv
             if RATINGS_SOURCE.exists():
                 sums: dict[int, float] = {}
                 counts: dict[int, int] = {}
@@ -580,8 +568,7 @@ def build_fallback_store() -> dict:
                         movies_by_id[mid]["rating_count"] = cnt
                         movies_by_id[mid]["average_rating"] = round(sums[mid] / cnt, 4)
 
-            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies "
-                  f"from source CSVs (no ready CSVs found).")
+            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies from source CSVs.")
         except Exception as exc:
             print(f"[MovieMatch] WARN: source movies/ratings load failed: {exc}")
 
@@ -625,14 +612,10 @@ def build_fallback_store() -> dict:
             for mid, tc in tag_counts.items():
                 top = sorted(tc.items(), key=lambda kv: kv[1], reverse=True)[:MAX_TAGS_PER_MOVIE]
                 tags_by_id[mid] = [t for t, _ in top]
-            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies "
-                  f"from source CSV.")
+            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies from source CSV.")
         except Exception as exc:
             print(f"[MovieMatch] WARN: source tags load failed: {exc}")
 
-    # ------------------------------------------------------------------
-    # Phase 3 — demo data as absolute last resort
-    # ------------------------------------------------------------------
     if not movies_by_id:
         print("[MovieMatch] WARN: no CSV data found; using built-in demo set.")
         demo_movies = [
@@ -729,7 +712,6 @@ def create_app():
         expire_on_commit=False,
     )
 
-    # Try to create tables; print clear diagnostic on failure
     try:
         with engine.begin() as conn:
             for statement in SCHEMA_SQL.split(";"):
@@ -871,12 +853,6 @@ def create_app():
       width: min(1040px, calc(100% - 40px));
       margin: 0 auto; padding: 52px 0;
     }
-    .notice {
-      margin-bottom: 20px; padding: 14px 18px;
-      border-radius: 14px;
-      background: #fff8e6; border: 1px solid #f5d06f; color: #7a5b00;
-      font-size: .92rem; line-height: 1.45;
-    }
     .hero, .selected {
       padding: 44px; border-radius: 24px;
       background: #ece9ff; margin-bottom: 34px;
@@ -954,13 +930,6 @@ def create_app():
     <a class="docs-link" href="/docs">API Docs</a>
   </header>
   <main class="container">
-    {% if using_fallback %}
-    <div class="notice">
-      <strong>Chế độ dữ liệu dự phòng:</strong>
-      Đang dùng dữ liệu CSV cục bộ thay vì PostgreSQL.
-      Tìm phim và xem gợi ý vẫn hoạt động bình thường.
-    </div>
-    {% endif %}
     {% block content %}{% endblock %}
   </main>
 </body>
@@ -1099,7 +1068,6 @@ def create_app():
         db=Depends(get_db),
     ):
         movies = []
-        using_fallback = False
         clean_query = q.strip()
         if clean_query:
             try:
@@ -1108,21 +1076,15 @@ def create_app():
                     {"pattern": f"%{clean_query}%", "limit": 20},
                 ).mappings().all()
                 movies = [normalize_movie_row(row) for row in rows]
-                # If DB returned 0 rows AND fallback has data, try fallback
                 if not movies and fallback["movies"]:
-                    fallback_hits = fallback_search(clean_query, 20)
-                    if fallback_hits:
-                        movies = fallback_hits
-                        using_fallback = True
+                    movies = fallback_search(clean_query, 20)
             except Exception as exc:
                 print(f"[MovieMatch] WARN: search fell back to local data: {exc}")
-                using_fallback = True
                 movies = fallback_search(clean_query, 20)
 
         html = env.get_template("index.html").render(
             query=clean_query,
             movies=movies,
-            using_fallback=using_fallback,
         )
         return HTMLResponse(html)
 
@@ -1135,7 +1097,6 @@ def create_app():
         movie_id: int,
         db=Depends(get_db),
     ):
-        using_fallback = False
         try:
             movie = db.execute(
                 GET_MOVIE, {"movie_id": movie_id}
@@ -1164,7 +1125,6 @@ def create_app():
             raise
         except Exception as exc:
             print(f"[MovieMatch] WARN: recommendations fell back to local data: {exc}")
-            using_fallback = True
             movie_dict = fallback_get_movie(movie_id)
             if movie_dict is None:
                 raise HTTPException(
@@ -1180,7 +1140,6 @@ def create_app():
         html = env.get_template("recommendations.html").render(
             movie=movie_dict,
             recommendations=recommendations,
-            using_fallback=using_fallback,
         )
         return HTMLResponse(html)
 
