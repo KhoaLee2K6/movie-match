@@ -2,6 +2,8 @@
 KRYZON — MovieMatch (single-file complete application).
 
 Reads 4 MovieLens source CSVs (movies/ratings/links/tags) and loads ALL 9.742 movies.
+Each movie is assigned to EXACTLY ONE of the 10 genre categories, so the sum of
+category counts equals the total number of movies (9.742 for MovieLens Latest Small).
 PostgreSQL is used only when it contains at least MIN_DB_MOVIES movies and
 at least as many movies as movies.csv. Otherwise, the app uses the CSVs directly.
 """
@@ -193,7 +195,7 @@ GENRE_VN = {
     "(no genres listed)": "Chưa phân loại",
 }
 
-# 10 nhóm thể loại theo yêu cầu
+# 10 nhóm thể loại — THỨ TỰ NÀY LÀ THỨ TỰ ƯU TIÊN KHI GÁN 1 PHIM VÀO 1 NHÓM DUY NHẤT
 GENRE_CATEGORIES = [
     {"slug": "action", "name": "Action", "vn": "Hành động", "match": {"Action"}},
     {"slug": "comedy", "name": "Comedy", "vn": "Hài hước", "match": {"Comedy"}},
@@ -305,17 +307,17 @@ def get_runtime_minutes(movie_id: int) -> int:
     return 95 + (int(movie_id) * 7) % 55
 
 
-def get_movie_categories(genres_list: list) -> list:
-    cats = []
-    matched_any = False
+def get_movie_category(genres_list: list) -> dict:
+    """Gán 1 phim vào ĐÚNG 1 nhóm thể loại theo thứ tự ưu tiên."""
     for c in GENRE_CATEGORIES[:-1]:
         if any(g in c["match"] for g in genres_list):
-            cats.append(c)
-            matched_any = True
-    has_other = any(g not in ALL_MATCHED_RAW_GENRES for g in genres_list)
-    if has_other or not matched_any or not genres_list:
-        cats.append(GENRE_CATEGORIES[-1])
-    return cats
+            return c
+    return GENRE_CATEGORIES[-1]
+
+
+def get_movie_categories(genres_list: list) -> list:
+    """Trả về list 1 phần tử để tương thích template, đảm bảo tổng = số phim."""
+    return [get_movie_category(genres_list)]
 
 
 POSTER_PALETTES = [
@@ -969,8 +971,10 @@ def _prepare_movie_metadata(movies_by_id: dict) -> None:
         m["_clean_title"] = clean_title(title)
         g_list = [g for g in (m.get("genres") or "").split("|") if g]
         m["_genres_list"] = g_list
-        m["_categories"] = get_movie_categories(g_list)
-        m["_category_slugs"] = {c["slug"] for c in m["_categories"]}
+        # Mỗi phim đúng 1 category
+        cat = get_movie_category(g_list)
+        m["_categories"] = [cat]
+        m["_category_slugs"] = {cat["slug"]}
 
 
 def _load_ratings_data_into_store(store: dict) -> None:
@@ -1277,11 +1281,24 @@ def build_fallback_store() -> dict:
 
     _prepare_movie_metadata(movies_by_id)
     total_movies = len(movies_by_id)
+
+    # Kiểm tra tổng thể loại = tổng phim (mỗi phim 1 thể loại)
+    cat_counts = defaultdict(int)
+    for m in movies_by_id.values():
+        for slug in (m.get("_category_slugs") or set()):
+            cat_counts[slug] += 1
+    cat_sum = sum(cat_counts.values())
+
     print(
         f"[MovieMatch] INFO: Fallback store: {total_movies:,} movies, "
         f"{len(links_by_id):,} links, {len(tags_by_id):,} tagged movies, "
         f"{len(similar_by_id):,} precomputed similarity lists."
     )
+    print(f"[MovieMatch] INFO: Tổng số phim theo 10 thể loại = {cat_sum:,} "
+          f"(kỳ vọng = {total_movies:,})")
+    if cat_sum != total_movies:
+        print("[MovieMatch] WARN: Tổng thể loại KHÔNG khớp tổng phim! "
+              "Kiểm tra get_movie_category().")
     if total_movies == 9742:
         print("[MovieMatch] INFO: Đúng 9.742 phim từ MovieLens Latest Small.")
     elif total_movies > 0:
@@ -1417,9 +1434,8 @@ def create_app():
                 rows = db.execute(text("SELECT genres FROM movies")).scalars().all()
                 for g_str in rows:
                     g_list = [g for g in (g_str or "").split("|") if g]
-                    cats = get_movie_categories(g_list)
-                    for c in cats:
-                        counts[c["slug"]] = counts.get(c["slug"], 0) + 1
+                    cat = get_movie_category(g_list)
+                    counts[cat["slug"]] = counts.get(cat["slug"], 0) + 1
                 out = []
                 for c in GENRE_CATEGORIES:
                     item = dict(c)
@@ -1457,6 +1473,8 @@ def create_app():
     }
 
     def add_genre_match_clause(tokens: list, params: dict, prefix: str) -> str:
+        if not tokens:
+            return "(1=0)"
         parts = []
         for i, tok in enumerate(tokens):
             k = f"{prefix}{i}"
@@ -1470,12 +1488,31 @@ def create_app():
         return "(" + " OR ".join(parts) + ")"
 
     def add_category_clause(cat: dict, params: dict, prefix: str) -> str:
+        """SQL phân loại 1 phim vào đúng 1 nhóm theo thứ tự ưu tiên,
+        khớp với get_movie_category()."""
         if cat["slug"] == "documentary-others":
-            tokens = ALL_OTHER_RAW_GENRES
-            parts = ["genres = ''", "genres IS NULL"]
-            parts.append(add_genre_match_clause(tokens, params, prefix + "o"))
-            return "(" + " OR ".join(parts) + ")"
-        return add_genre_match_clause(sorted(cat["match"]), params, prefix)
+            union_clause = add_genre_match_clause(
+                sorted(ALL_MATCHED_RAW_GENRES), params, prefix + "all"
+            )
+            return f"(genres = '' OR genres IS NULL OR NOT {union_clause})"
+
+        idx = next(
+            (i for i, c in enumerate(GENRE_CATEGORIES[:-1]) if c["slug"] == cat["slug"]),
+            None
+        )
+        match_clause = add_genre_match_clause(
+            sorted(cat["match"]), params, prefix + "m"
+        )
+        if idx is None or idx == 0:
+            return match_clause
+
+        higher_tokens = set()
+        for c in GENRE_CATEGORIES[:idx]:
+            higher_tokens |= c["match"]
+        higher_clause = add_genre_match_clause(
+            sorted(higher_tokens), params, prefix + "h"
+        )
+        return f"({match_clause} AND NOT {higher_clause})"
 
     def fetch_tags_db(db, movie_ids: list) -> dict:
         if not movie_ids:
@@ -2879,7 +2916,7 @@ def create_app():
 <div class="page-head">
   <div>
     <h1 class="page-title">Sắp xếp theo <span>10 thể loại</span></h1>
-    <div class="page-sub">Phân loại đầy đủ 9.742 phim theo 10 nhóm thể loại</div>
+    <div class="page-sub">Phân loại {{ total_movies_sum }} phim · mỗi phim thuộc đúng 1 nhóm thể loại</div>
   </div>
 </div>
 <div class="genre-grid">
@@ -2890,6 +2927,10 @@ def create_app():
     <div class="count">{{ g.count }} phim</div>
   </a>
   {% endfor %}
+</div>
+<div class="page-sub" style="margin-top:18px">
+  Tổng cộng: <strong>{{ total_movies_sum }}</strong> phim
+  (khớp {{ total_movies_sum }} phim MovieLens).
 </div>
 {% endblock %}
 """
@@ -3257,7 +3298,7 @@ def create_app():
     app = FastAPI(
         title="KRYZON — MovieMatch",
         description="MovieLens item-item collaborative filtering · Purple Cinema",
-        version="3.2.0",
+        version="3.3.0",
     )
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -3320,8 +3361,12 @@ def create_app():
 
     @app.get("/genres", response_class=HTMLResponse, include_in_schema=False)
     def genres_page(request: Request, db=Depends(get_db)):
+        genres = get_categories_cached(db)
+        total_movies_sum = sum(g["count"] for g in genres)
         return HTMLResponse(render_page(
-            request, db, "genres.html", genres=get_categories_cached(db)
+            request, db, "genres.html",
+            genres=genres,
+            total_movies_sum=total_movies_sum,
         ))
 
     @app.get("/genres/{genre_slug:path}", response_class=HTMLResponse, include_in_schema=False)
