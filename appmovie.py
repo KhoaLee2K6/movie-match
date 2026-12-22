@@ -1,5 +1,5 @@
 """
-MovieMatch — single-file complete application.
+MovieMatch — single-file complete application (fixed version).
 
 Commands:
     python moviematch.py build    # build data CSVs from MovieLens
@@ -15,60 +15,27 @@ Environment variables:
 Data layout:
     Place 4 MovieLens CSVs in ./data/ml-latest-small/:
         movies.csv, ratings.csv, links.csv, tags.csv
-
-================================================================================
-SETUP — LINUX / MACOS (bash / zsh)
-================================================================================
-    createdb moviematch
-    export DATABASE_URL='postgresql://moviematch_htgl_user:rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl'
-    python moviematch.py build
-    python moviematch.py load
-    python moviematch.py serve
-
-================================================================================
-SETUP — WINDOWS POWERSHELL
-================================================================================
-    createdb moviematch
-    $env:DATABASE_URL = 'postgresql://moviematch_htgl_user:rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl'
-    python moviematch.py build
-    python moviematch.py load
-    python moviematch.py serve
-
-================================================================================
-SETUP — WINDOWS CMD (Command Prompt)
-================================================================================
-    createdb moviematch
-    set DATABASE_URL=postgresql://moviematch_htgl_user:rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl
-    python moviematch.py build
-    python moviematch.py load
-    python moviematch.py serve
-
-================================================================================
-DEPLOY — RENDER.COM
-================================================================================
-    1) Create a PostgreSQL instance on Render (same region as Web Service).
-    2) Copy the "Internal Database URL".
-    3) Web Service → Environment → add:
-           Key:   DATABASE_URL
-           Value: <Internal Database URL>
-    4) Redeploy.
-    5) Commit the 4 ready CSVs (movies_ready.csv, links_ready.csv,
-       tags_ready.csv, similarities_ready.csv) to the repo, then in
-       Render Shell run:  python moviematch.py load
-    6) Verify:  https://<app>.onrender.com/health
 """
 
 from __future__ import annotations
 
 import os
-from dotenv import load_dotenv
-
-load_dotenv()
-
-DATABASE_URL = os.getenv("DATABASE_URL")
-
 import sys
 from pathlib import Path
+
+# ============================================================================
+# ENV LOADING — DO NOT poison Render environment
+# ============================================================================
+
+# Only load .env for local development.
+# On Render, environment variables are injected directly by the platform,
+# and any .env file accidentally committed would override the real DB URL.
+if not os.getenv("RENDER"):
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
 
 # ============================================================================
 # CONFIGURATION
@@ -99,6 +66,15 @@ DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
 )
 
+# TEMPORARY fallback used ONLY on Render when DATABASE_URL env var is not set.
+# WARNING: contains credentials — remove before making the repository public.
+# Preferred: set DATABASE_URL in Render Dashboard → Web Service → Environment.
+RENDER_DATABASE_URL_FALLBACK = (
+    "postgresql+psycopg://moviematch_htgl_user:"
+    "rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@"
+    "dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl"
+)
+
 
 def normalize_database_url(url: str) -> str:
     if url.startswith("postgres://"):
@@ -108,9 +84,18 @@ def normalize_database_url(url: str) -> str:
     return url
 
 
-DATABASE_URL = normalize_database_url(
-    os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
-)
+def resolve_database_url() -> str:
+    env_url = (os.getenv("DATABASE_URL") or "").strip()
+    if env_url:
+        return normalize_database_url(env_url)
+    if os.getenv("RENDER"):
+        print("[MovieMatch] WARN: DATABASE_URL not set on Render; "
+              "using embedded Render PostgreSQL URL (temporary).")
+        return normalize_database_url(RENDER_DATABASE_URL_FALLBACK)
+    return normalize_database_url(DEFAULT_DATABASE_URL)
+
+
+DATABASE_URL = resolve_database_url()
 
 
 # ============================================================================
@@ -424,11 +409,10 @@ def load_db() -> None:
 
 
 # ============================================================================
-# HELP (OS-aware setup guide)
+# HELP
 # ============================================================================
 
 def print_setup_help() -> None:
-    """Print setup commands tailored to the current OS."""
     is_windows = os.name == "nt"
     shell = os.environ.get("COMSPEC", "")
     is_powershell = is_windows and "powershell" in shell.lower()
@@ -438,44 +422,27 @@ def print_setup_help() -> None:
 
     if is_windows:
         if is_powershell:
-            print("Detected: Windows PowerShell")
-            print()
+            print("Detected: Windows PowerShell\n")
             print("  createdb moviematch")
             print(f"  $env:DATABASE_URL = '{DEFAULT_DATABASE_URL}'")
             print("  python moviematch.py build")
             print("  python moviematch.py load")
             print("  python moviematch.py serve")
-            print()
-            print("Permanent (User scope):")
-            print("  [Environment]::SetEnvironmentVariable(")
-            print(f"    'DATABASE_URL', '{DEFAULT_DATABASE_URL}', 'User')")
         else:
-            print("Detected: Windows CMD")
-            print()
+            print("Detected: Windows CMD\n")
             print("  createdb moviematch")
             print(f"  set DATABASE_URL={DEFAULT_DATABASE_URL}")
             print("  python moviematch.py build")
             print("  python moviematch.py load")
             print("  python moviematch.py serve")
-            print()
-            print("Permanent (User scope):")
-            print(f'  setx DATABASE_URL "{DEFAULT_DATABASE_URL}"')
-            print("  (then open a NEW CMD window)")
     else:
-        print("Detected: Linux / macOS (bash / zsh)")
-        print()
+        print("Detected: Linux / macOS\n")
         print("  createdb moviematch")
         print(f"  export DATABASE_URL='{DEFAULT_DATABASE_URL}'")
         print("  python moviematch.py build")
         print("  python moviematch.py load")
         print("  python moviematch.py serve")
-        print()
-        print("Add to ~/.bashrc or ~/.zshrc to make it permanent:")
-        print(f"  export DATABASE_URL='{DEFAULT_DATABASE_URL}'")
 
-    print()
-    print("Note: `scripts/load_to_postgres.py` does NOT exist in this project.")
-    print("      Use `python moviematch.py load` (or `setup` for build+load).")
     print()
     print("Render.com deploy:")
     print("  1) Create PostgreSQL on Render, copy Internal Database URL")
@@ -486,13 +453,14 @@ def print_setup_help() -> None:
 
 
 # ============================================================================
-# FALLBACK STORE (for UI when PostgreSQL is unavailable)
+# FALLBACK STORE — loads from ready CSVs, source CSVs, or demo data
 # ============================================================================
 
 def build_fallback_store() -> dict:
-    """Load ready CSVs into memory, or use a built-in demo set.
-
-    Guarantees that clicking 'Tìm phim' never returns 500 when DB is down.
+    """Load data into memory from (in priority order):
+        1. *_ready.csv (fast, pre-computed, includes similarities)
+        2. Source MovieLens CSVs (movies.csv / ratings.csv / links.csv / tags.csv)
+        3. Built-in demo set (15 movies)
     """
     import csv
 
@@ -501,6 +469,9 @@ def build_fallback_store() -> dict:
     tags_by_id: dict[int, list[str]] = {}
     similar_by_id: dict[int, list[dict]] = {}
 
+    # ------------------------------------------------------------------
+    # Phase 1 — load *_ready.csv files (preferred)
+    # ------------------------------------------------------------------
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -568,9 +539,102 @@ def build_fallback_store() -> dict:
             for mid in similar_by_id:
                 similar_by_id[mid].sort(key=lambda r: r["rank"])
     except Exception as exc:
-        print(f"[MovieMatch] WARN: fallback CSV load failed: {exc}")
+        print(f"[MovieMatch] WARN: ready-CSV fallback load failed: {exc}")
 
+    # ------------------------------------------------------------------
+    # Phase 2 — fall back to source CSVs (movies/ratings/links/tags)
+    # ------------------------------------------------------------------
+    if not movies_by_id and MOVIES_SOURCE.exists():
+        try:
+            with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        mid = int(row["movieId"])
+                    except Exception:
+                        continue
+                    movies_by_id[mid] = {
+                        "movie_id": mid,
+                        "title": row.get("title") or "",
+                        "genres": row.get("genres") or "",
+                        "average_rating": 0.0,
+                        "rating_count": 0,
+                    }
+
+            # Compute rating stats from ratings.csv
+            if RATINGS_SOURCE.exists():
+                sums: dict[int, float] = {}
+                counts: dict[int, int] = {}
+                with RATINGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
+                    for row in csv.DictReader(f):
+                        try:
+                            mid = int(row["movieId"])
+                            rating = float(row["rating"])
+                        except Exception:
+                            continue
+                        if mid not in movies_by_id:
+                            continue
+                        sums[mid] = sums.get(mid, 0.0) + rating
+                        counts[mid] = counts.get(mid, 0) + 1
+                for mid, cnt in counts.items():
+                    if mid in movies_by_id and cnt > 0:
+                        movies_by_id[mid]["rating_count"] = cnt
+                        movies_by_id[mid]["average_rating"] = round(sums[mid] / cnt, 4)
+
+            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies "
+                  f"from source CSVs (no ready CSVs found).")
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: source movies/ratings load failed: {exc}")
+
+    if not links_by_id and LINKS_SOURCE.exists():
+        try:
+            with LINKS_SOURCE.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        mid = int(row["movieId"])
+                    except Exception:
+                        continue
+                    imdb = (row.get("imdbId") or "").strip() or None
+                    if imdb and imdb.lower() in ("nan", "none"):
+                        imdb = None
+                    tmdb_raw = (row.get("tmdbId") or "").strip()
+                    tmdb = None
+                    if tmdb_raw and tmdb_raw.lower() not in ("nan", "none"):
+                        try:
+                            tmdb = int(float(tmdb_raw))
+                        except Exception:
+                            tmdb = None
+                    links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
+            print(f"[MovieMatch] INFO: Loaded {len(links_by_id):,} links from source CSV.")
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: source links load failed: {exc}")
+
+    if not tags_by_id and TAGS_SOURCE.exists():
+        try:
+            tag_counts: dict[int, dict[str, int]] = {}
+            with TAGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        mid = int(row["movieId"])
+                    except Exception:
+                        continue
+                    tag = (row.get("tag") or "").strip()
+                    if not tag:
+                        continue
+                    tag_counts.setdefault(mid, {})
+                    tag_counts[mid][tag] = tag_counts[mid].get(tag, 0) + 1
+            for mid, tc in tag_counts.items():
+                top = sorted(tc.items(), key=lambda kv: kv[1], reverse=True)[:MAX_TAGS_PER_MOVIE]
+                tags_by_id[mid] = [t for t, _ in top]
+            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies "
+                  f"from source CSV.")
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: source tags load failed: {exc}")
+
+    # ------------------------------------------------------------------
+    # Phase 3 — demo data as absolute last resort
+    # ------------------------------------------------------------------
     if not movies_by_id:
+        print("[MovieMatch] WARN: no CSV data found; using built-in demo set.")
         demo_movies = [
             (1, "Toy Story (1995)", "Adventure|Animation|Children|Comedy|Fantasy", 3.92, 215),
             (2, "Jumanji (1995)", "Adventure|Children|Fantasy", 3.39, 110),
@@ -589,21 +653,11 @@ def build_fallback_store() -> dict:
             (2571, "Matrix, The (1999)", "Action|Sci-Fi|Thriller", 4.19, 280),
         ]
         demo_links = {
-            1: ("0114709", 862),
-            2: ("0113497", 8844),
-            3: ("0113228", 15602),
-            6: ("0113277", 949),
-            10: ("0113189", 710),
-            260: ("0076759", 11),
-            296: ("0110912", 680),
-            318: ("0111161", 278),
-            356: ("0109830", 13),
-            589: ("0103064", 280),
-            858: ("0068646", 238),
-            1036: ("0107290", 329),
-            1198: ("0082971", 85),
-            1214: ("0078748", 348),
-            2571: ("0133093", 603),
+            1: ("0114709", 862), 2: ("0113497", 8844), 3: ("0113228", 15602),
+            6: ("0113277", 949), 10: ("0113189", 710), 260: ("0076759", 11),
+            296: ("0110912", 680), 318: ("0111161", 278), 356: ("0109830", 13),
+            589: ("0103064", 280), 858: ("0068646", 238), 1036: ("0107290", 329),
+            1198: ("0082971", 85), 1214: ("0078748", 348), 2571: ("0133093", 603),
         }
         demo_tags = {
             1: ["pixar", "toys", "funny"],
@@ -614,11 +668,8 @@ def build_fallback_store() -> dict:
         }
         for mid, title, genres, avg, cnt in demo_movies:
             movies_by_id[mid] = {
-                "movie_id": mid,
-                "title": title,
-                "genres": genres,
-                "average_rating": avg,
-                "rating_count": cnt,
+                "movie_id": mid, "title": title, "genres": genres,
+                "average_rating": avg, "rating_count": cnt,
             }
             imdb, tmdb = demo_links.get(mid, (None, None))
             links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
@@ -632,23 +683,15 @@ def build_fallback_store() -> dict:
         }
         for mid, lst in demo_similar.items():
             similar_by_id[mid] = [
-                {
-                    "movie_id": mid,
-                    "similar_movie_id": smid,
-                    "similarity": sim,
-                    "common_raters": common,
-                    "rank": rank,
-                }
+                {"movie_id": mid, "similar_movie_id": smid,
+                 "similarity": sim, "common_raters": common, "rank": rank}
                 for smid, sim, common, rank in lst
             ]
             for smid, sim, common, rank in lst:
                 if smid not in similar_by_id:
                     similar_by_id[smid] = [{
-                        "movie_id": smid,
-                        "similar_movie_id": mid,
-                        "similarity": sim,
-                        "common_raters": common,
-                        "rank": 1,
+                        "movie_id": smid, "similar_movie_id": mid,
+                        "similarity": sim, "common_raters": common, "rank": 1,
                     }]
 
     return {
@@ -686,7 +729,7 @@ def create_app():
         expire_on_commit=False,
     )
 
-    # --- Tự tạo các bảng còn thiếu (tránh UndefinedTable khi nâng cấp schema) ---
+    # Try to create tables; print clear diagnostic on failure
     try:
         with engine.begin() as conn:
             for statement in SCHEMA_SQL.split(";"):
@@ -914,8 +957,8 @@ def create_app():
     {% if using_fallback %}
     <div class="notice">
       <strong>Chế độ dữ liệu dự phòng:</strong>
-      Chưa kết nối được PostgreSQL (kiểm tra biến môi trường <code>DATABASE_URL</code> trên Render).
-      Bạn vẫn có thể tìm phim và xem gợi ý bình thường bằng dữ liệu CSV/mẫu tích hợp.
+      Đang dùng dữ liệu CSV cục bộ thay vì PostgreSQL.
+      Tìm phim và xem gợi ý vẫn hoạt động bình thường.
     </div>
     {% endif %}
     {% block content %}{% endblock %}
@@ -1065,6 +1108,12 @@ def create_app():
                     {"pattern": f"%{clean_query}%", "limit": 20},
                 ).mappings().all()
                 movies = [normalize_movie_row(row) for row in rows]
+                # If DB returned 0 rows AND fallback has data, try fallback
+                if not movies and fallback["movies"]:
+                    fallback_hits = fallback_search(clean_query, 20)
+                    if fallback_hits:
+                        movies = fallback_hits
+                        using_fallback = True
             except Exception as exc:
                 print(f"[MovieMatch] WARN: search fell back to local data: {exc}")
                 using_fallback = True
