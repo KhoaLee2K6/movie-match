@@ -30,14 +30,19 @@ if not os.getenv("RENDER"):
 # ============================================================================
 
 ROOT = Path(__file__).resolve().parent
+
+# Thư mục lưu dữ liệu đã xử lý và dữ liệu người dùng
 DATA_DIR = ROOT / "data"
-SOURCE_DIR = DATA_DIR / "ml-latest-small"
+
+# Thư mục chứa dữ liệu MovieLens gốc
+SOURCE_DIR = ROOT / "ml-latest-small"
 
 MOVIES_SOURCE = SOURCE_DIR / "movies.csv"
 RATINGS_SOURCE = SOURCE_DIR / "ratings.csv"
 LINKS_SOURCE = SOURCE_DIR / "links.csv"
 TAGS_SOURCE = SOURCE_DIR / "tags.csv"
 
+# Các file dữ liệu sau khi xử lý
 MOVIES_READY = DATA_DIR / "movies_ready.csv"
 SIMILARITIES_READY = DATA_DIR / "similarities_ready.csv"
 LINKS_READY = DATA_DIR / "links_ready.csv"
