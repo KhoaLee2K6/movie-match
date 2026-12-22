@@ -1,20 +1,9 @@
 """
-MovieMatch — single-file complete application (no banner version).
+MovieMatch — single-file complete application.
 
-Commands:
-    python moviematch.py build    # build data CSVs from MovieLens
-    python moviematch.py load     # load CSVs into PostgreSQL
-    python moviematch.py setup    # build + load (one-shot)
-    python moviematch.py serve    # start web server (default)
-    python moviematch.py help     # print setup instructions for current OS
-
-Environment variables:
-    DATABASE_URL   PostgreSQL connection string
-                   default: postgresql+psycopg://postgres:postgres@localhost:5432/moviematch
-
-Data layout:
-    Place 4 MovieLens CSVs in ./data/ml-latest-small/:
-        movies.csv, ratings.csv, links.csv, tags.csv
+Reads 4 MovieLens source CSVs (movies/ratings/links/tags).
+If *_ready.csv exists → uses them (fast path).
+If not → loads source CSVs and computes similarities on-the-fly in pure Python.
 """
 
 from __future__ import annotations
@@ -22,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from collections import defaultdict
 
 # ============================================================================
 # ENV LOADING
@@ -58,6 +48,8 @@ SIGNIFICANCE_THRESHOLD = 10
 CANDIDATE_K = 60
 FINAL_K = 20
 MAX_TAGS_PER_MOVIE = 15
+# Pure-Python similarity cap (avoid slow startup on huge datasets)
+PURE_PYTHON_MAX_RATINGS = 300_000
 
 DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
@@ -150,7 +142,7 @@ CREATE INDEX IF NOT EXISTS idx_tags_movie_count
 
 
 # ============================================================================
-# BUILD
+# BUILD (offline, needs pandas/scipy/sklearn)
 # ============================================================================
 
 def build_pipeline() -> None:
@@ -380,10 +372,8 @@ def load_db() -> None:
                     while chunk := src.read(1024 * 1024):
                         copy.write(chunk)
 
-            cur.execute("ANALYZE movies;")
-            cur.execute("ANALYZE movie_links;")
-            cur.execute("ANALYZE movie_tags;")
-            cur.execute("ANALYZE movie_similarities;")
+            for t in ("movies", "movie_links", "movie_tags", "movie_similarities"):
+                cur.execute(f"ANALYZE {t};")
 
             cur.execute("SELECT COUNT(*) FROM movies;")
             movie_count = cur.fetchone()[0]
@@ -419,24 +409,18 @@ def print_setup_help() -> None:
             print("Detected: Windows PowerShell\n")
             print("  createdb moviematch")
             print(f"  $env:DATABASE_URL = '{DEFAULT_DATABASE_URL}'")
-            print("  python moviematch.py build")
-            print("  python moviematch.py load")
-            print("  python moviematch.py serve")
         else:
             print("Detected: Windows CMD\n")
             print("  createdb moviematch")
             print(f"  set DATABASE_URL={DEFAULT_DATABASE_URL}")
-            print("  python moviematch.py build")
-            print("  python moviematch.py load")
-            print("  python moviematch.py serve")
     else:
         print("Detected: Linux / macOS\n")
         print("  createdb moviematch")
         print(f"  export DATABASE_URL='{DEFAULT_DATABASE_URL}'")
-        print("  python moviematch.py build")
-        print("  python moviematch.py load")
-        print("  python moviematch.py serve")
 
+    print("  python moviematch.py build")
+    print("  python moviematch.py load")
+    print("  python moviematch.py serve")
     print()
     print("Render.com deploy:")
     print("  1) Create PostgreSQL on Render, copy Internal Database URL")
@@ -447,23 +431,156 @@ def print_setup_help() -> None:
 
 
 # ============================================================================
-# FALLBACK STORE — reads ready CSVs or source CSVs into RAM
-# Used silently so UI never 500s when PostgreSQL is unavailable or empty.
+# PURE-PYTHON SIMILARITY COMPUTATION
+# Used by fallback when similarities_ready.csv does not exist.
+# User-centric approach: O(u × r_u²) instead of O(m²).
+# ============================================================================
+
+def compute_similarities_pure_python(
+    movies_by_id: dict[int, dict],
+    ratings_pairs: list[tuple[int, int, float]],
+) -> dict[int, list[dict]]:
+    """Compute item-item adjusted cosine + significance weighting.
+
+    Args:
+        movies_by_id: {movie_id: {...}}
+        ratings_pairs: list of (user_id, movie_id, rating)
+
+    Returns:
+        {movie_id: [{movie_id, similar_movie_id, similarity,
+                     common_raters, rank}, ...]}
+    """
+    if not ratings_pairs:
+        return {}
+
+    # Build user -> {movie: rating} and movie counts
+    user_ratings: dict[int, dict[int, float]] = defaultdict(dict)
+    movie_counts: dict[int, int] = defaultdict(int)
+
+    for uid, mid, rating in ratings_pairs:
+        if mid not in movies_by_id:
+            continue
+        user_ratings[uid][mid] = rating
+        movie_counts[mid] += 1
+
+    if not user_ratings:
+        return {}
+
+    # Compute user means
+    user_means = {
+        uid: sum(r.values()) / len(r.values())
+        for uid, r in user_ratings.items() if r
+    }
+
+    # Filter movies with >= MIN_RATINGS_PER_MOVIE
+    valid_movies = {mid for mid, cnt in movie_counts.items()
+                    if cnt >= MIN_RATINGS_PER_MOVIE}
+
+    if len(valid_movies) < 2:
+        return {}
+
+    # Centered ratings per movie (only for valid movies)
+    # and norms
+    norms: dict[int, float] = {}
+    for uid, ratings in user_ratings.items():
+        mean = user_means[uid]
+        for mid, rating in ratings.items():
+            if mid not in valid_movies:
+                continue
+            # store centered rating inside a per-movie dict built later
+            # for norm computation we accumulate here:
+            pass
+
+    # Build per-movie centered ratings: {mid: {uid: centered}}
+    centered: dict[int, dict[int, float]] = {mid: {} for mid in valid_movies}
+    for uid, ratings in user_ratings.items():
+        mean = user_means[uid]
+        for mid, rating in ratings.items():
+            if mid in valid_movies:
+                centered[mid][uid] = rating - mean
+
+    # Compute norms
+    for mid, r in centered.items():
+        sq = sum(v * v for v in r.values())
+        norms[mid] = sq ** 0.5 if sq > 0 else 0.0
+
+    # User-centric pair accumulation: for each user,
+    # for each pair of movies they rated → accumulate dot + count
+    dot_products: dict[tuple[int, int], float] = defaultdict(float)
+    common_counts: dict[tuple[int, int], int] = defaultdict(int)
+
+    for uid, ratings in user_ratings.items():
+        mean = user_means[uid]
+        valid_rated = [
+            (mid, rating - mean)
+            for mid, rating in ratings.items()
+            if mid in valid_movies
+        ]
+        n = len(valid_rated)
+        for i in range(n):
+            mid1, r1 = valid_rated[i]
+            for j in range(i + 1, n):
+                mid2, r2 = valid_rated[j]
+                key = (mid1, mid2) if mid1 < mid2 else (mid2, mid1)
+                dot_products[key] += r1 * r2
+                common_counts[key] += 1
+
+    # Build similarity lists
+    similarities: dict[int, list[tuple[int, float, int]]] = defaultdict(list)
+    for (mid1, mid2), dot in dot_products.items():
+        common = common_counts[(mid1, mid2)]
+        if common < MIN_COMMON_RATERS:
+            continue
+        n1, n2 = norms[mid1], norms[mid2]
+        if n1 == 0 or n2 == 0:
+            continue
+        cosine = dot / (n1 * n2)
+        weight = min(common / SIGNIFICANCE_THRESHOLD, 1.0)
+        final = cosine * weight
+        if final <= 0:
+            continue
+        similarities[mid1].append((mid2, final, common))
+        similarities[mid2].append((mid1, final, common))
+
+    # Sort, take top FINAL_K, attach rank
+    result: dict[int, list[dict]] = {}
+    for mid, lst in similarities.items():
+        lst.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        result[mid] = [
+            {
+                "movie_id": mid,
+                "similar_movie_id": m2,
+                "similarity": round(s, 6),
+                "common_raters": c,
+                "rank": rank,
+            }
+            for rank, (m2, s, c) in enumerate(lst[:FINAL_K], start=1)
+        ]
+
+    return result
+
+
+# ============================================================================
+# FALLBACK STORE — reads ready CSVs, source CSVs, or demo data
 # ============================================================================
 
 def build_fallback_store() -> dict:
-    """Load data into memory from (in priority order):
-        1. *_ready.csv (pre-computed)
-        2. Source MovieLens CSVs (movies/ratings/links/tags)
+    """Load data into memory in priority order:
+        1. *_ready.csv (pre-computed; fastest)
+        2. Source MovieLens CSVs → compute similarities in pure Python
         3. Built-in demo set (last resort)
     """
     import csv
+    import time
 
     movies_by_id: dict[int, dict] = {}
     links_by_id: dict[int, dict] = {}
     tags_by_id: dict[int, list[str]] = {}
     similar_by_id: dict[int, list[dict]] = {}
 
+    # ------------------------------------------------------------------
+    # Phase 1 — ready CSVs (preferred)
+    # ------------------------------------------------------------------
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -530,8 +647,18 @@ def build_fallback_store() -> dict:
                     })
             for mid in similar_by_id:
                 similar_by_id[mid].sort(key=lambda r: r["rank"])
+
+        if movies_by_id:
+            print(f"[MovieMatch] INFO: Fallback loaded from ready CSVs: "
+                  f"{len(movies_by_id):,} movies, {len(similar_by_id):,} "
+                  f"movies with similarities.")
     except Exception as exc:
         print(f"[MovieMatch] WARN: ready-CSV fallback load failed: {exc}")
+
+    # ------------------------------------------------------------------
+    # Phase 2 — source CSVs (movies + ratings + links + tags)
+    # ------------------------------------------------------------------
+    ratings_pairs: list[tuple[int, int, float]] = []
 
     if not movies_by_id and MOVIES_SOURCE.exists():
         try:
@@ -555,6 +682,7 @@ def build_fallback_store() -> dict:
                 with RATINGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
                     for row in csv.DictReader(f):
                         try:
+                            uid = int(row["userId"])
                             mid = int(row["movieId"])
                             rating = float(row["rating"])
                         except Exception:
@@ -563,15 +691,19 @@ def build_fallback_store() -> dict:
                             continue
                         sums[mid] = sums.get(mid, 0.0) + rating
                         counts[mid] = counts.get(mid, 0) + 1
+                        ratings_pairs.append((uid, mid, rating))
+
                 for mid, cnt in counts.items():
                     if mid in movies_by_id and cnt > 0:
                         movies_by_id[mid]["rating_count"] = cnt
                         movies_by_id[mid]["average_rating"] = round(sums[mid] / cnt, 4)
 
-            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies from source CSVs.")
+            print(f"[MovieMatch] INFO: Loaded {len(movies_by_id):,} movies, "
+                  f"{len(ratings_pairs):,} ratings from source CSVs.")
         except Exception as exc:
             print(f"[MovieMatch] WARN: source movies/ratings load failed: {exc}")
 
+    # links from source
     if not links_by_id and LINKS_SOURCE.exists():
         try:
             with LINKS_SOURCE.open("r", encoding="utf-8", newline="") as f:
@@ -591,10 +723,11 @@ def build_fallback_store() -> dict:
                         except Exception:
                             tmdb = None
                     links_by_id[mid] = {"imdb_id": imdb, "tmdb_id": tmdb}
-            print(f"[MovieMatch] INFO: Loaded {len(links_by_id):,} links from source CSV.")
+            print(f"[MovieMatch] INFO: Loaded {len(links_by_id):,} links.")
         except Exception as exc:
             print(f"[MovieMatch] WARN: source links load failed: {exc}")
 
+    # tags from source
     if not tags_by_id and TAGS_SOURCE.exists():
         try:
             tag_counts: dict[int, dict[str, int]] = {}
@@ -612,10 +745,41 @@ def build_fallback_store() -> dict:
             for mid, tc in tag_counts.items():
                 top = sorted(tc.items(), key=lambda kv: kv[1], reverse=True)[:MAX_TAGS_PER_MOVIE]
                 tags_by_id[mid] = [t for t, _ in top]
-            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies from source CSV.")
+            print(f"[MovieMatch] INFO: Loaded tags for {len(tags_by_id):,} movies.")
         except Exception as exc:
             print(f"[MovieMatch] WARN: source tags load failed: {exc}")
 
+    # ------------------------------------------------------------------
+    # Phase 2.5 — compute similarities from ratings (pure Python)
+    # ------------------------------------------------------------------
+    if (not similar_by_id
+            and ratings_pairs
+            and movies_by_id
+            and len(ratings_pairs) <= PURE_PYTHON_MAX_RATINGS):
+        try:
+            t0 = time.time()
+            print(f"[MovieMatch] INFO: Computing similarities for "
+                  f"{len(ratings_pairs):,} ratings (pure Python)...")
+            computed = compute_similarities_pure_python(
+                movies_by_id, ratings_pairs
+            )
+            similar_by_id = computed
+            elapsed = time.time() - t0
+            print(f"[MovieMatch] INFO: Computed similarities for "
+                  f"{len(computed):,} movies in {elapsed:.1f}s.")
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: pure-Python similarity computation failed: {exc}")
+    elif (not similar_by_id
+          and ratings_pairs
+          and len(ratings_pairs) > PURE_PYTHON_MAX_RATINGS):
+        print(f"[MovieMatch] WARN: {len(ratings_pairs):,} ratings exceeds "
+              f"pure-Python cap ({PURE_PYTHON_MAX_RATINGS:,}); "
+              f"skipping similarity computation. Run `python moviematch.py build` "
+              f"locally and commit similarities_ready.csv.")
+
+    # ------------------------------------------------------------------
+    # Phase 3 — demo data (last resort)
+    # ------------------------------------------------------------------
     if not movies_by_id:
         print("[MovieMatch] WARN: no CSV data found; using built-in demo set.")
         demo_movies = [
@@ -1231,6 +1395,7 @@ def create_app():
                 "database": "error",
                 "detail": str(exc),
                 "fallback_movies": len(fallback["movies"]),
+                "fallback_similarities": len(fallback["similarities"]),
             }
 
     return app
