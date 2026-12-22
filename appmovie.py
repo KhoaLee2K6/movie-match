@@ -1,3 +1,11 @@
+"""
+KRYZON — MovieMatch (single-file complete application).
+
+Reads 4 MovieLens source CSVs (movies/ratings/links/tags) and loads ALL 9.742 movies.
+PostgreSQL is used only when it contains at least MIN_DB_MOVIES movies and
+at least as many movies as movies.csv. Otherwise, the app uses the CSVs directly.
+"""
+
 import base64
 import csv
 import hashlib
@@ -30,19 +38,29 @@ if not os.getenv("RENDER"):
 # ============================================================================
 
 ROOT = Path(__file__).resolve().parent
-
-# Thư mục lưu dữ liệu đã xử lý và dữ liệu người dùng
 DATA_DIR = ROOT / "data"
 
-# Thư mục chứa dữ liệu MovieLens gốc
-SOURCE_DIR = ROOT / "ml-latest-small"
+
+def find_source_dir() -> Path:
+    candidates = [
+        DATA_DIR / "ml-latest-small",
+        ROOT / "ml-latest-small",
+        DATA_DIR,
+        ROOT,
+    ]
+    for p in candidates:
+        if (p / "movies.csv").exists() and (p / "ratings.csv").exists():
+            return p
+    return DATA_DIR / "ml-latest-small"
+
+
+SOURCE_DIR = find_source_dir()
 
 MOVIES_SOURCE = SOURCE_DIR / "movies.csv"
 RATINGS_SOURCE = SOURCE_DIR / "ratings.csv"
 LINKS_SOURCE = SOURCE_DIR / "links.csv"
 TAGS_SOURCE = SOURCE_DIR / "tags.csv"
 
-# Các file dữ liệu sau khi xử lý
 MOVIES_READY = DATA_DIR / "movies_ready.csv"
 SIMILARITIES_READY = DATA_DIR / "similarities_ready.csv"
 LINKS_READY = DATA_DIR / "links_ready.csv"
@@ -55,9 +73,8 @@ CANDIDATE_K = 60
 FINAL_K = 20
 MAX_TAGS_PER_MOVIE = 15
 
-# Chỉ coi PostgreSQL là "ready" khi có ít nhất chừng này phim.
-# Tránh DB cũ/demo 15 phim đè lên bộ CSV 9.742 phim.
-MIN_DB_MOVIES = 5000
+# PostgreSQL chỉ được dùng khi có đủ phim và không ít hơn movies.csv
+MIN_DB_MOVIES = 9000
 
 DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
@@ -206,6 +223,7 @@ RUNTIME = {
     "db_similarities_ready": False,
     "store": None,
     "genres_cache": None,
+    "csv_movie_count": 0,
 }
 
 USER_STORE_FILE = DATA_DIR / "user_store.json"
@@ -288,8 +306,6 @@ def get_runtime_minutes(movie_id: int) -> int:
 
 
 def get_movie_categories(genres_list: list) -> list:
-    """Map raw genres to the 10 target categories.
-    Every movie gets at least 1 category."""
     cats = []
     matched_any = False
     for c in GENRE_CATEGORIES[:-1]:
@@ -1029,6 +1045,7 @@ def _load_ratings_data_into_store(store: dict) -> None:
 def _load_movies_from_source() -> dict:
     result = {}
     if not MOVIES_SOURCE.exists():
+        print(f"[MovieMatch] WARN: movies.csv not found: {MOVIES_SOURCE}")
         return result
     try:
         with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
@@ -1107,7 +1124,7 @@ def build_fallback_store() -> dict:
     tags_by_id = {}
     similar_by_id = {}
 
-    # Phase 1 — ready CSVs (preferred if they contain full data)
+    # Phase 1 — ready CSVs
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -1177,7 +1194,7 @@ def build_fallback_store() -> dict:
     except Exception as exc:
         print(f"[MovieMatch] WARN: ready-CSV fallback load failed: {exc}")
 
-    # Phase 2 — source CSVs; reload if they contain MORE movies than ready/current
+    # Phase 2 — source CSVs (reload if source has more movies)
     source_movies = _load_movies_from_source()
     if source_movies and len(source_movies) > len(movies_by_id):
         print(f"[MovieMatch] INFO: nạp lại {len(source_movies):,} phim từ movies.csv "
@@ -1259,11 +1276,17 @@ def build_fallback_store() -> dict:
             ]
 
     _prepare_movie_metadata(movies_by_id)
+    total_movies = len(movies_by_id)
     print(
-        f"[MovieMatch] INFO: Fallback store: {len(movies_by_id):,} movies, "
+        f"[MovieMatch] INFO: Fallback store: {total_movies:,} movies, "
         f"{len(links_by_id):,} links, {len(tags_by_id):,} tagged movies, "
         f"{len(similar_by_id):,} precomputed similarity lists."
     )
+    if total_movies == 9742:
+        print("[MovieMatch] INFO: Đúng 9.742 phim từ MovieLens Latest Small.")
+    elif total_movies > 0:
+        print(f"[MovieMatch] WARN: Có {total_movies:,} phim, không phải 9.742. "
+              f"Kiểm tra lại movies.csv trong {SOURCE_DIR}")
     return store
 
 
@@ -1278,6 +1301,21 @@ def create_app():
     from sqlalchemy import bindparam, create_engine, text
     from sqlalchemy.exc import IntegrityError
     from sqlalchemy.orm import sessionmaker
+
+    def _count_csv_movies() -> int:
+        if not MOVIES_SOURCE.exists():
+            return 0
+        try:
+            with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
+                return sum(1 for _ in csv.DictReader(f))
+        except Exception as exc:
+            print(f"[MovieMatch] WARN: count movies.csv failed: {exc}")
+            return 0
+
+    csv_movie_count = _count_csv_movies()
+    RUNTIME["csv_movie_count"] = csv_movie_count
+    print(f"[MovieMatch] INFO: SOURCE_DIR = {SOURCE_DIR} "
+          f"(movies.csv={csv_movie_count:,} phim)")
 
     engine_kwargs = {
         "pool_pre_ping": True,
@@ -1307,13 +1345,18 @@ def create_app():
                 text("SELECT COUNT(*) FROM movie_similarities")
             ).scalar()
             RUNTIME["db_connected"] = True
-            # Chỉ coi DB là ready khi có đủ phim (>= MIN_DB_MOVIES)
-            RUNTIME["db_ready"] = bool(cnt and int(cnt) >= MIN_DB_MOVIES)
+            db_movie_count = int(cnt or 0)
+            use_db = db_movie_count >= MIN_DB_MOVIES
+            if use_db and csv_movie_count > 0 and db_movie_count < csv_movie_count:
+                print(f"[MovieMatch] INFO: DB có {db_movie_count:,} phim < "
+                      f"CSV {csv_movie_count:,} phim → ưu tiên CSV.")
+                use_db = False
+            RUNTIME["db_ready"] = use_db
             RUNTIME["db_similarities_ready"] = bool(scnt and int(scnt) > 0)
             print(
-                f"[MovieMatch] INFO: DB connected: movies={cnt}, "
-                f"similarities={scnt}, db_ready={RUNTIME['db_ready']} "
-                f"(threshold={MIN_DB_MOVIES})"
+                f"[MovieMatch] INFO: DB movies={db_movie_count:,}, "
+                f"CSV movies={csv_movie_count:,}, "
+                f"similarities={scnt}, db_ready={use_db}"
             )
     except Exception as exc:
         print(f"[MovieMatch] WARN: DB/schema init failed: {exc}")
@@ -1321,6 +1364,7 @@ def create_app():
         RUNTIME["db_connected"] = False
         RUNTIME["db_ready"] = False
         RUNTIME["db_similarities_ready"] = False
+        print(f"[MovieMatch] INFO: Fallback CSV movies = {csv_movie_count:,}")
 
     def ensure_store() -> dict:
         if RUNTIME["store"] is None:
@@ -1364,7 +1408,6 @@ def create_app():
         return out
 
     def get_categories_cached(db) -> list:
-        """Return the 10 target categories with movie counts (9.742 movies)."""
         if RUNTIME["genres_cache"] is not None:
             return RUNTIME["genres_cache"]
 
@@ -3214,7 +3257,7 @@ def create_app():
     app = FastAPI(
         title="KRYZON — MovieMatch",
         description="MovieLens item-item collaborative filtering · Purple Cinema",
-        version="3.1.0",
+        version="3.2.0",
     )
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -3616,17 +3659,21 @@ def create_app():
                 "db_ready": RUNTIME["db_ready"],
                 "db_similarities_ready": RUNTIME["db_similarities_ready"],
                 "min_db_movies_threshold": MIN_DB_MOVIES,
+                "csv_movies": RUNTIME.get("csv_movie_count", 0),
                 "tables": tables,
                 "fallback_movies": len(store.get("movies", {})),
                 "fallback_similarities": len(store.get("similarities", {})),
+                "source_dir": str(SOURCE_DIR),
             }
         except Exception as exc:
             return {
                 "status": "error",
                 "database": "error",
                 "detail": str(exc),
+                "csv_movies": RUNTIME.get("csv_movie_count", 0),
                 "fallback_movies": len(store.get("movies", {})),
                 "fallback_similarities": len(store.get("similarities", {})),
+                "source_dir": str(SOURCE_DIR),
             }
 
     return app
