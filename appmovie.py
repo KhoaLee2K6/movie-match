@@ -6,8 +6,6 @@ If *_ready.csv exists → uses them (fast path).
 If not → loads source CSVs and computes similarities on-the-fly in pure Python.
 """
 
-from __future__ import annotations
-
 import base64
 import csv
 import hashlib
@@ -237,7 +235,7 @@ def clean_title(title: str) -> str:
     return t
 
 
-def split_hero_title(title: str) -> tuple[str, str]:
+def split_hero_title(title: str) -> tuple:
     t = clean_title(title)
     if ":" in t:
         a, b = t.split(":", 1)
@@ -297,7 +295,7 @@ def decorate_movie(d: dict) -> dict:
     return d
 
 
-def enrich_fallback_movie(store: dict, movie_id: int) -> dict | None:
+def enrich_fallback_movie(store: dict, movie_id: int):
     m = store["movies"].get(int(movie_id))
     if not m:
         return None
@@ -341,7 +339,7 @@ def make_session_token(user_id: int, username: str) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def parse_session_token(token: str) -> dict | None:
+def parse_session_token(token: str):
     try:
         pad = "=" * (-len(token) % 4)
         raw = base64.urlsafe_b64decode(token + pad).decode("utf-8")
@@ -387,7 +385,7 @@ def _write_user_store_unlocked(data: dict) -> None:
         print(f"[MovieMatch] WARN: save user store failed: {exc}")
 
 
-def file_create_user(username: str, password_hash: str) -> tuple[dict | None, str | None]:
+def file_create_user(username: str, password_hash: str):
     with _user_file_lock:
         data = _read_user_store_unlocked()
         key = username.strip().lower()
@@ -407,14 +405,14 @@ def file_create_user(username: str, password_hash: str) -> tuple[dict | None, st
         return dict(user), None
 
 
-def file_get_user_by_username(username: str) -> dict | None:
+def file_get_user_by_username(username: str):
     with _user_file_lock:
         data = _read_user_store_unlocked()
         u = data["users"].get(username.strip().lower())
         return dict(u) if u else None
 
 
-def file_get_user_by_id(user_id: int) -> dict | None:
+def file_get_user_by_id(user_id: int):
     with _user_file_lock:
         data = _read_user_store_unlocked()
         for u in data["users"].values():
@@ -450,14 +448,14 @@ def file_delete_user(user_id: int) -> bool:
         return True
 
 
-def file_get_favorites(username: str) -> list[int]:
+def file_get_favorites(username: str) -> list:
     with _user_file_lock:
         data = _read_user_store_unlocked()
         key = username.strip().lower()
         return [int(x) for x in data["favorites"].get(key, [])]
 
 
-def file_toggle_favorite(user_id: int, username: str, movie_id: int) -> tuple[bool, int]:
+def file_toggle_favorite(user_id: int, username: str, movie_id: int):
     with _user_file_lock:
         data = _read_user_store_unlocked()
         key = username.strip().lower()
@@ -551,7 +549,7 @@ CREATE INDEX IF NOT EXISTS idx_user_favorites_user
 
 
 # ============================================================================
-# BUILD
+# BUILD / LOAD / HELP
 # ============================================================================
 
 def build_pipeline() -> None:
@@ -655,9 +653,9 @@ def build_pipeline() -> None:
     model.fit(matrix)
     distances, neighbor_indices = model.kneighbors(matrix)
 
-    rows: list[dict] = []
+    rows = []
     for source_index, source_movie_id in enumerate(movie_ids_array):
-        candidates: list[tuple[int, float, int]] = []
+        candidates = []
         for distance, target_index in zip(
             distances[source_index], neighbor_indices[source_index]
         ):
@@ -699,10 +697,6 @@ def build_pipeline() -> None:
     print(f"Tags:         {len(tags_agg):>8,} -> {TAGS_READY}")
     print(f"Sparse matrix: {matrix.shape}, nonzero={matrix.nnz:,}")
 
-
-# ============================================================================
-# LOAD
-# ============================================================================
 
 def load_db() -> None:
     import psycopg
@@ -781,10 +775,6 @@ def load_db() -> None:
     print(f"Loaded {similarity_count:,} similarity rows.")
 
 
-# ============================================================================
-# HELP
-# ============================================================================
-
 def print_setup_help() -> None:
     is_windows = os.name == "nt"
     shell = os.environ.get("COMSPEC", "")
@@ -819,10 +809,10 @@ def print_setup_help() -> None:
 
 
 # ============================================================================
-# LAZY PURE-PYTHON SIMILARITY
+# LAZY PURE-PYTHON SIMILARITY + FALLBACK STORE
 # ============================================================================
 
-def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list[dict]:
+def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list:
     movie_id = int(movie_id)
     cached = store["similarities"].get(movie_id)
     if cached is not None and cached:
@@ -856,7 +846,7 @@ def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list[
             dot[other_mid] += r_c * other_c
             common[other_mid] += 1
 
-    candidates: list[tuple[int, float, int]] = []
+    candidates = []
     for other_mid, dval in dot.items():
         c = common[other_mid]
         if c < MIN_COMMON_RATERS:
@@ -887,7 +877,7 @@ def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list[
     return rows
 
 
-def _prepare_movie_metadata(movies_by_id: dict[int, dict]) -> None:
+def _prepare_movie_metadata(movies_by_id: dict) -> None:
     for m in movies_by_id.values():
         title = m.get("title") or ""
         m["_title_lower"] = title.lower()
@@ -899,9 +889,9 @@ def _prepare_movie_metadata(movies_by_id: dict[int, dict]) -> None:
 def _load_ratings_data_into_store(store: dict) -> None:
     if not RATINGS_SOURCE.exists():
         return
-    user_ratings: dict[int, dict[int, float]] = defaultdict(dict)
-    movie_counts: dict[int, int] = defaultdict(int)
-    sums: dict[int, float] = defaultdict(float)
+    user_ratings = defaultdict(dict)
+    movie_counts = defaultdict(int)
+    sums = defaultdict(float)
     try:
         with RATINGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
             for row in csv.DictReader(f):
@@ -932,12 +922,12 @@ def _load_ratings_data_into_store(store: dict) -> None:
         uid: sum(r.values()) / len(r.values())
         for uid, r in user_ratings.items() if r
     }
-    user_centered: dict[int, dict[int, float]] = {}
-    centered_by_movie: dict[int, dict[int, float]] = {mid: {} for mid in valid_movies}
+    user_centered = {}
+    centered_by_movie = {mid: {} for mid in valid_movies}
 
     for uid, rmap in user_ratings.items():
         mean = user_means.get(uid, 0.0)
-        uc: dict[int, float] = {}
+        uc = {}
         for mid, rating in rmap.items():
             if mid not in valid_movies:
                 continue
@@ -947,7 +937,7 @@ def _load_ratings_data_into_store(store: dict) -> None:
         if uc:
             user_centered[uid] = uc
 
-    norms: dict[int, float] = {}
+    norms = {}
     for mid, umap in centered_by_movie.items():
         sq = sum(v * v for v in umap.values())
         norms[mid] = math.sqrt(sq) if sq > 0 else 0.0
@@ -965,17 +955,12 @@ def _load_ratings_data_into_store(store: dict) -> None:
     )
 
 
-# ============================================================================
-# FALLBACK STORE — reads ready CSVs, source CSVs, or demo data
-# ============================================================================
-
 def build_fallback_store() -> dict:
-    movies_by_id: dict[int, dict] = {}
-    links_by_id: dict[int, dict] = {}
-    tags_by_id: dict[int, list[str]] = {}
-    similar_by_id: dict[int, list[dict]] = {}
+    movies_by_id = {}
+    links_by_id = {}
+    tags_by_id = {}
+    similar_by_id = {}
 
-    # Phase 1 — ready CSVs
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -1045,7 +1030,6 @@ def build_fallback_store() -> dict:
     except Exception as exc:
         print(f"[MovieMatch] WARN: ready-CSV fallback load failed: {exc}")
 
-    # Phase 2 — source CSVs
     if not movies_by_id and MOVIES_SOURCE.exists():
         try:
             with MOVIES_SOURCE.open("r", encoding="utf-8", newline="") as f:
@@ -1090,7 +1074,7 @@ def build_fallback_store() -> dict:
 
     if not tags_by_id and TAGS_SOURCE.exists():
         try:
-            tag_counts: dict[int, dict[str, int]] = {}
+            tag_counts = {}
             with TAGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
                 for row in csv.DictReader(f):
                     try:
@@ -1246,7 +1230,7 @@ def create_app():
         finally:
             db.close()
 
-    def safe_next(next_url: str | None) -> str:
+    def safe_next(next_url):
         if not next_url:
             return "/"
         n = next_url.strip()
@@ -1263,7 +1247,7 @@ def create_app():
         if page >= total_pages - 2:
             pages.update([total_pages - 3, total_pages - 2, total_pages - 1])
         clean = sorted(p for p in pages if 1 <= p <= total_pages)
-        out: list = []
+        out = []
         prev = 0
         for p in clean:
             if prev and p > prev + 1:
@@ -1272,10 +1256,7 @@ def create_app():
             prev = p
         return out
 
-    # ------------------------------------------------------------------
-    # GENRES
-    # ------------------------------------------------------------------
-    def build_genre_list(counts: dict[str, int]) -> list[dict]:
+    def build_genre_list(counts: dict) -> list:
         items = []
         for name, count in counts.items():
             items.append({
@@ -1287,10 +1268,10 @@ def create_app():
         items.sort(key=lambda x: (-x["count"], x["vn"]))
         return items
 
-    def get_genres_cached(db) -> list[dict]:
+    def get_genres_cached(db) -> list:
         if RUNTIME["genres_cache"] is not None:
             return RUNTIME["genres_cache"]
-        counts: dict[str, int] = defaultdict(int)
+        counts = defaultdict(int)
         if RUNTIME["db_ready"]:
             try:
                 rows = db.execute(text("SELECT genres FROM movies")).scalars().all()
@@ -1309,9 +1290,6 @@ def create_app():
         RUNTIME["genres_cache"] = build_genre_list(counts)
         return RUNTIME["genres_cache"]
 
-    # ------------------------------------------------------------------
-    # DB HELPERS
-    # ------------------------------------------------------------------
     SQL_YEAR_EXPR = (
         r"COALESCE(CAST(substring(title from '\(([0-9]{4})\)') AS INTEGER), 0)"
     )
@@ -1324,7 +1302,7 @@ def create_app():
         "title_desc": "LOWER(title) DESC, movie_id ASC",
     }
 
-    def fetch_tags_db(db, movie_ids: list[int]) -> dict[int, list[str]]:
+    def fetch_tags_db(db, movie_ids: list) -> dict:
         if not movie_ids:
             return {}
         try:
@@ -1332,7 +1310,7 @@ def create_app():
                 "SELECT movie_id, tag FROM movie_tags "
                 "WHERE movie_id IN :ids ORDER BY movie_id ASC, tag_count DESC"
             ).bindparams(bindparam("ids", expanding=True))
-            res: dict[int, list[str]] = {}
+            res = {}
             for row in db.execute(stmt, {"ids": list(movie_ids)}).mappings().all():
                 mid = int(row["movie_id"])
                 if len(res.setdefault(mid, [])) < MAX_TAGS_PER_MOVIE:
@@ -1342,11 +1320,11 @@ def create_app():
             print(f"[MovieMatch] WARN: fetch tags failed: {exc}")
             return {}
 
-    def db_enrich_movies(db, rows) -> list[dict]:
+    def db_enrich_movies(db, rows) -> list:
         if not rows:
             return []
         ids = [int(r["movie_id"]) for r in rows]
-        links_map: dict[int, dict] = {}
+        links_map = {}
         tags_map = fetch_tags_db(db, ids)
         try:
             stmt = text(
@@ -1376,12 +1354,7 @@ def create_app():
             out.append(decorate_movie(d))
         return out
 
-    # ------------------------------------------------------------------
-    # DATA SERVICES
-    # ------------------------------------------------------------------
-    def fallback_list_movies(
-        q: str, genre: str, sort: str, page: int, page_size: int
-    ) -> tuple[list[dict], int]:
+    def fallback_list_movies(q: str, genre: str, sort: str, page: int, page_size: int):
         store = ensure_store()
         ql = (q or "").strip().lower()
         g = (genre or "").strip()
@@ -1444,13 +1417,13 @@ def create_app():
     def list_movies_service(
         db, q: str = "", genre: str = "", sort: str = "count_desc",
         page: int = 1, page_size: int = 24,
-    ) -> tuple[list[dict], int]:
+    ):
         page = max(1, int(page))
         page_size = max(1, min(100, int(page_size)))
         if RUNTIME["db_ready"]:
             try:
                 where = ["1=1"]
-                params: dict = {}
+                params = {}
                 if q and q.strip():
                     where.append("LOWER(title) LIKE LOWER(:pattern)")
                     params["pattern"] = f"%{q.strip()}%"
@@ -1484,7 +1457,7 @@ def create_app():
                 print(f"[MovieMatch] WARN: DB list failed, fallback: {exc}")
         return fallback_list_movies(q, genre, sort, page, page_size)
 
-    def get_movie_service(db, movie_id: int) -> dict | None:
+    def get_movie_service(db, movie_id: int):
         movie_id = int(movie_id)
         if RUNTIME["db_ready"]:
             try:
@@ -1516,7 +1489,7 @@ def create_app():
         store = ensure_store()
         return enrich_fallback_movie(store, movie_id)
 
-    def fallback_get_similar(movie_id: int, limit: int = 20) -> list[dict]:
+    def fallback_get_similar(movie_id: int, limit: int = 20) -> list:
         store = ensure_store()
         sims = lazy_similar_for_movie(store, int(movie_id), limit)
         out = []
@@ -1530,7 +1503,7 @@ def create_app():
             out.append(target)
         return out
 
-    def get_similar_service(db, movie_id: int, limit: int = 20) -> list[dict]:
+    def get_similar_service(db, movie_id: int, limit: int = 20) -> list:
         movie_id = int(movie_id)
         if RUNTIME["db_ready"] and RUNTIME["db_similarities_ready"]:
             try:
@@ -1571,7 +1544,7 @@ def create_app():
                 print(f"[MovieMatch] WARN: DB similar failed, fallback: {exc}")
         return fallback_get_similar(movie_id, limit)
 
-    def get_movies_by_ids_service(db, ids: list[int]) -> list[dict]:
+    def get_movies_by_ids_service(db, ids: list) -> list:
         clean_ids = [int(i) for i in ids]
         if not clean_ids:
             return []
@@ -1595,10 +1568,7 @@ def create_app():
                 out.append(item)
         return out
 
-    # ------------------------------------------------------------------
-    # AUTH + FAVORITES
-    # ------------------------------------------------------------------
-    def get_current_user(request: Request, db) -> dict | None:
+    def get_current_user(request, db):
         token = request.cookies.get("mm_session")
         if not token:
             return None
@@ -1633,7 +1603,7 @@ def create_app():
             }
         return None
 
-    def authenticate_user(db, username: str, password: str) -> dict | None:
+    def authenticate_user(db, username: str, password: str):
         uname = username.strip()
         if RUNTIME["db_ready"]:
             try:
@@ -1665,7 +1635,7 @@ def create_app():
             }
         return None
 
-    def create_user_account(db, username: str, password: str) -> tuple[dict | None, str | None]:
+    def create_user_account(db, username: str, password: str):
         uname = username.strip()
         pw_hash = hash_password(password)
         if RUNTIME["db_ready"]:
@@ -1706,7 +1676,7 @@ def create_app():
             "source": "file",
         }, None
 
-    def change_password_service(db, user: dict, current_pw: str, new_pw: str) -> str | None:
+    def change_password_service(db, user: dict, current_pw: str, new_pw: str):
         if user.get("source") == "db":
             try:
                 row = db.execute(
@@ -1731,7 +1701,7 @@ def create_app():
         file_change_password(user["user_id"], hash_password(new_pw))
         return None
 
-    def delete_account_service(db, user: dict, password: str) -> str | None:
+    def delete_account_service(db, user: dict, password: str):
         if user.get("source") == "db":
             try:
                 row = db.execute(
@@ -1756,7 +1726,7 @@ def create_app():
         file_delete_user(user["user_id"])
         return None
 
-    def get_favorite_ids_ordered(db, user: dict | None) -> list[int]:
+    def get_favorite_ids_ordered(db, user: dict) -> list:
         if not user:
             return []
         if user.get("source") == "db":
@@ -1774,10 +1744,10 @@ def create_app():
                 return []
         return list(reversed(file_get_favorites(user["username"])))
 
-    def get_favorite_ids(db, user: dict | None) -> set[int]:
+    def get_favorite_ids(db, user) -> set:
         return set(get_favorite_ids_ordered(db, user))
 
-    def toggle_favorite_service(db, user: dict, movie_id: int) -> tuple[bool, int]:
+    def toggle_favorite_service(db, user: dict, movie_id: int):
         if user.get("source") == "db":
             try:
                 mid = int(movie_id)
@@ -1858,7 +1828,6 @@ def create_app():
     }
     a { color: inherit; }
 
-    /* HEADER */
     .site-header {
       position: sticky; top: 0; z-index: 60;
       background: var(--white);
@@ -1948,7 +1917,6 @@ def create_app():
     .page-title span { color: var(--primary); }
     .page-sub { color: var(--muted); font-size: 13px; margin-top: 6px; }
 
-    /* HERO */
     .hero-frame {
       position: relative; border-radius: 20px; overflow: hidden;
       background: var(--dark);
@@ -2052,7 +2020,6 @@ def create_app():
     }
     .hero-dot.active { width: 22px; background: var(--light); }
 
-    /* SECTIONS */
     .section { margin-top: 44px; }
     .section-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 18px; }
     .section-title { font-family: Poppins, Inter, sans-serif; font-size: 22px; font-weight: 700; margin: 0; color: var(--dark); letter-spacing: -0.4px; }
@@ -2060,7 +2027,6 @@ def create_app():
     .see-all { color: var(--primary); text-decoration: none; font-size: 12.5px; font-weight: 700; }
     .see-all:hover { color: var(--dark); text-decoration: underline; }
 
-    /* MOVIE GRID & CARDS */
     .movie-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 22px 16px; }
     .movie-card { min-width: 0; }
     .poster-wrap {
@@ -2133,7 +2099,6 @@ def create_app():
     .btn-remove:hover { background: var(--primary); color: var(--white); border-color: var(--primary); }
     .table-fav { position: static; width: 28px; height: 28px; }
 
-    /* GENRES */
     .genre-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 16px; }
     .genre-card {
       position: relative; padding: 22px; border-radius: 14px;
@@ -2150,7 +2115,6 @@ def create_app():
     .genre-card .raw { font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; opacity: .8; }
     .genre-card .count { margin-top: 14px; font-size: 12px; font-weight: 800; opacity: .95; }
 
-    /* FILTER + TABLE */
     .filter-bar {
       display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
       margin: 16px 0 18px; padding: 14px 16px;
@@ -2224,7 +2188,6 @@ def create_app():
     .page-link.disabled { opacity: .35; pointer-events: none; }
     .page-ellipsis { color: var(--muted); padding: 8px 4px; font-size: 12px; }
 
-    /* DETAIL */
     .back-link { display: inline-flex; align-items: center; gap: 8px; color: var(--primary); text-decoration: none; font-size: 13px; font-weight: 600; margin: 6px 0 16px; }
     .back-link:hover { color: var(--dark); }
     .detail-header {
@@ -2250,7 +2213,6 @@ def create_app():
     .detail-fav-btn:not(.active) { background: var(--bg); color: var(--dark); border-color: var(--light); }
     .sim-meta { color: var(--primary); font-size: 10.5px; margin-top: 5px; line-height: 1.4; font-weight: 600; }
 
-    /* AUTH / ACCOUNT */
     .auth-wrap { max-width: 460px; margin: 34px auto; }
     .auth-card {
       background: var(--white); border: 1px solid var(--border);
@@ -3049,7 +3011,7 @@ def create_app():
         })
         return templates.get_template(template_name).render(**ctx)
 
-    def build_home_slides(db) -> list[dict]:
+    def build_home_slides(db) -> list:
         priority_ids = [122912, 2571, 58559, 79132, 109487, 296, 858, 260, 1]
         picked = get_movies_by_ids_service(db, priority_ids)[:4]
         picked_ids = {int(m["movie_id"]) for m in picked}
@@ -3083,9 +3045,6 @@ def create_app():
         version="2.1.0",
     )
 
-    # ------------------------------------------------------------------
-    # PAGE ROUTES
-    # ------------------------------------------------------------------
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def home_page(request: Request, db=Depends(get_db)):
         slides = build_home_slides(db)
@@ -3237,9 +3196,6 @@ def create_app():
             movie=movie, recommendations=similar,
         ))
 
-    # ------------------------------------------------------------------
-    # AUTH ROUTES
-    # ------------------------------------------------------------------
     @app.post("/auth/login", include_in_schema=False)
     def auth_login(
         request: Request,
@@ -3368,9 +3324,6 @@ def create_app():
         resp.delete_cookie("mm_session", path="/")
         return resp
 
-    # ------------------------------------------------------------------
-    # FAVORITES FORM ROUTE
-    # ------------------------------------------------------------------
     @app.post("/favorites/toggle/{movie_id}", include_in_schema=False)
     def toggle_favorite_form(
         movie_id: int,
@@ -3396,9 +3349,6 @@ def create_app():
         toggle_favorite_service(db, user, movie_id)
         return RedirectResponse(safe_next(next), status_code=303)
 
-    # ------------------------------------------------------------------
-    # JSON API
-    # ------------------------------------------------------------------
     @app.get("/api/movies", tags=["Movies"])
     def api_search_movies(
         q: str = "",
@@ -3512,10 +3462,6 @@ if len(sys.argv) > 1 and sys.argv[1] in ("build", "load", "setup", "help"):
 else:
     app = create_app()
 
-
-# ============================================================================
-# ENTRYPOINT
-# ============================================================================
 
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
