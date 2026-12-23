@@ -1,7 +1,8 @@
 """
-KRYZON — MovieMatch (single-file complete application) — v2
+KRYZON — MovieMatch (single-file complete application) — v3
 - 12 thể loại (multi-assignment cho 11 nhóm + Documentary & Other là leftover)
 - Bắt buộc Đăng ký → Đăng nhập → mới vào web
+- KHÔNG dùng ảnh poster — thay bằng Identity Card (6 yếu tố nhận diện)
 """
 
 import base64
@@ -38,13 +39,7 @@ DATA_DIR = ROOT / "data"
 
 
 def find_source_dir() -> Path:
-    candidates = [
-        DATA_DIR / "ml-latest-small",
-        ROOT / "ml-latest-small",
-        DATA_DIR,
-        ROOT,
-    ]
-    for p in candidates:
+    for p in (DATA_DIR / "ml-latest-small", ROOT / "ml-latest-small", DATA_DIR, ROOT):
         if (p / "movies.csv").exists() and (p / "ratings.csv").exists():
             return p
     return DATA_DIR / "ml-latest-small"
@@ -69,47 +64,14 @@ FINAL_K = 20
 MAX_TAGS_PER_MOVIE = 15
 MIN_DB_MOVIES = 9000
 
-DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
-)
+DEFAULT_DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5432/moviematch"
 RENDER_DATABASE_URL_FALLBACK = (
     "postgresql+psycopg://moviematch_htgl_user:"
     "rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@"
     "dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl"
 )
 
-TMDB_W500 = "https://image.tmdb.org/t/p/w500"
-TMDB_ORIG = "https://image.tmdb.org/t/p/original"
-
-POSTER_PATHS = {
-    122912: "/7WsyChQLEftFiDOVTGkv3hFpyyt.jpg",
-    2571: "/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg",
-    58559: "/qJ2tW6WMUDux911r6m7haRef0WH.jpg",
-    79132: "/oYuLEt3zVCKq57qu2F8dT7NIa6f.jpg",
-    109487: "/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
-    296: "/d5iIlFn5s0ImszYzBPb8JPIfbXD.jpg",
-    858: "/3bhkrj58Vtu7enYsRolD1fZdja1.jpg",
-    260: "/6FfCtAuVAW8XJjZ7eWeLibRLWTw.jpg",
-    1: "/uXDfjJbdP4ijW5hWSBrPrlKpxab.jpg",
-    2959: "/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg",
-    356: "/arw2vcBveWOVZr6pxd9XTd1TdQa.jpg",
-    318: "/9cqNxx0GxF0bflZmeSMuL5tnGzr.jpg",
-}
-
-BACKDROP_PATHS = {
-    122912: "/bOGkgRGdhrBYJSLpXaxhXVstddV.jpg",
-    2571: "/icmmSD4vTTDKOq2vvdulafOGw93.jpg",
-    58559: "/hqkIcbrOHL86UncnHIsHVcVmzue.jpg",
-    79132: "/s3TBrRGB1iav7gFOCNx3H31MoES.jpg",
-    109487: "/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
-    296: "/suaEOtk1N1sgg2MTM7oZd2cfVp3.jpg",
-    858: "/tmU7GeKVybMWFButWEGl2M4GeiP.jpg",
-    260: "/6FfCtAuVAW8XJjZ7eWeLibRLWTw.jpg",
-    1: "/3Rfvhy1Nl6sSGJwyjb0QRoMBGNZ.jpg",
-    2959: "/hZkgoQYus5vegHoetLkCJzb17zJ.jpg",
-    356: "/3h1JZGDhZ8nzxdgvkxha0hVVZ5w.jpg",
-    318: "/kXfqcdQKsToO0OUXHcrrNCHDBzO.jpg",
-}
+# ❌ ĐÃ XOÁ: POSTER_PATHS, BACKDROP_PATHS, TMDB_W500, TMDB_ORIG
 
 RUNTIME_BY_ID = {
     122912: 149, 2571: 136, 58559: 152, 79132: 148, 109487: 169,
@@ -130,31 +92,16 @@ SYNOPSIS_BY_ID = {
 }
 
 GENRE_VN = {
-    "Action": "Hành động",
-    "Adventure": "Phiêu lưu",
-    "Animation": "Hoạt hình",
-    "Children": "Gia đình / Thiếu nhi",
-    "Comedy": "Hài hước",
-    "Crime": "Hình sự",
-    "Documentary": "Tài liệu",
-    "Drama": "Chính kịch",
-    "Fantasy": "Giả tưởng",
-    "Film-Noir": "Phim đen",
-    "Horror": "Kinh dị",
-    "IMAX": "IMAX",
-    "Musical": "Âm nhạc",
-    "Mystery": "Bí ẩn",
-    "Romance": "Tình cảm",
-    "Sci-Fi": "Khoa học viễn tưởng",
-    "Thriller": "Ly kỳ / Giật gân",
-    "War": "Chiến tranh",
-    "Western": "Cao bồi / Viễn Tây",
+    "Action": "Hành động", "Adventure": "Phiêu lưu", "Animation": "Hoạt hình",
+    "Children": "Gia đình / Thiếu nhi", "Comedy": "Hài hước", "Crime": "Hình sự",
+    "Documentary": "Tài liệu", "Drama": "Chính kịch", "Fantasy": "Giả tưởng",
+    "Film-Noir": "Phim đen", "Horror": "Kinh dị", "IMAX": "IMAX",
+    "Musical": "Âm nhạc", "Mystery": "Bí ẩn", "Romance": "Tình cảm",
+    "Sci-Fi": "Khoa học viễn tưởng", "Thriller": "Ly kỳ / Giật gân",
+    "War": "Chiến tranh", "Western": "Cao bồi / Viễn Tây",
     "(no genres listed)": "Chưa phân loại",
 }
 
-# ============================================================================
-# 12 THỂ LOẠI — 11 nhóm chính (multi-assignment) + 1 nhóm "còn lại" độc quyền
-# ============================================================================
 GENRE_CATEGORIES = [
     {"slug": "drama", "name": "Drama", "vn": "Chính kịch", "match": {"Drama"}},
     {"slug": "comedy", "name": "Comedy", "vn": "Hài hước", "match": {"Comedy"}},
@@ -164,38 +111,29 @@ GENRE_CATEGORIES = [
     {"slug": "romance", "name": "Romance", "vn": "Tình cảm", "match": {"Romance"}},
     {"slug": "adventure", "name": "Adventure", "vn": "Phiêu lưu", "match": {"Adventure"}},
     {"slug": "crime", "name": "Crime", "vn": "Hình sự", "match": {"Crime"}},
-    {"slug": "sci-fi", "name": "Sci-Fi", "vn": "Khoa học viễn tưởng",
-     "match": {"Sci-Fi", "IMAX"}},
+    {"slug": "sci-fi", "name": "Sci-Fi", "vn": "Khoa học viễn tưởng", "match": {"Sci-Fi"}},
     {"slug": "horror", "name": "Horror", "vn": "Kinh dị", "match": {"Horror"}},
-    {"slug": "animation-children", "name": "Animation – Children",
-     "vn": "Hoạt hình, thiếu nhi", "match": {"Animation", "Children"}},
+    {"slug": "animation-children", "name": "Animation – Children", "vn": "Hoạt hình, thiếu nhi",
+     "match": {"Animation", "Children"}},
     {"slug": "fantasy", "name": "Fantasy", "vn": "Giả tưởng", "match": {"Fantasy"}},
     {"slug": "documentary-other", "name": "Documentary & Other",
      "vn": "Tài liệu và thể loại khác", "match": None},
 ]
 
-# Raw genres thuộc 11 nhóm chính (KHÔNG gồm Documentary & Other)
 ALL_MATCHED_RAW_GENRES = set()
 for _cat in GENRE_CATEGORIES[:-1]:
     ALL_MATCHED_RAW_GENRES |= _cat["match"]
-
 ALL_OTHER_RAW_GENRES = sorted(set(GENRE_VN.keys()) - ALL_MATCHED_RAW_GENRES)
 CATEGORY_BY_SLUG = {c["slug"]: c for c in GENRE_CATEGORIES}
 
 RUNTIME = {
-    "db_connected": False,
-    "db_ready": False,
-    "db_similarities_ready": False,
-    "store": None,
-    "genres_cache": None,
-    "csv_movie_count": 0,
+    "db_connected": False, "db_ready": False, "db_similarities_ready": False,
+    "store": None, "genres_cache": None, "csv_movie_count": 0,
 }
 
 USER_STORE_FILE = DATA_DIR / "user_store.json"
 _user_file_lock = threading.Lock()
-SESSION_SECRET = os.getenv(
-    "SESSION_SECRET", "kryzon-purple-cinema-secret"
-).encode("utf-8")
+SESSION_SECRET = os.getenv("SESSION_SECRET", "kryzon-purple-cinema-secret").encode("utf-8")
 
 
 def normalize_database_url(url: str) -> str:
@@ -211,8 +149,7 @@ def resolve_database_url() -> str:
     if env_url:
         return normalize_database_url(env_url)
     if os.getenv("RENDER"):
-        print("[MovieMatch] WARN: DATABASE_URL not set on Render; "
-              "using embedded Render PostgreSQL URL.")
+        print("[MovieMatch] WARN: DATABASE_URL not set on Render; using embedded URL.")
         return normalize_database_url(RENDER_DATABASE_URL_FALLBACK)
     return normalize_database_url(DEFAULT_DATABASE_URL)
 
@@ -270,10 +207,6 @@ def get_runtime_minutes(movie_id: int) -> int:
 
 
 def get_movie_category_slugs(genres_list: list) -> set:
-    """Trả về SET slug của các nhóm thể loại khớp với phim.
-    - 11 nhóm chính: multi-assignment (phim có thể thuộc nhiều nhóm)
-    - Documentary & Other: chỉ gán khi phim KHÔNG khớp bất kỳ nhóm chính nào.
-    """
     matched = set()
     for c in GENRE_CATEGORIES[:-1]:
         if any(g in c["match"] for g in genres_list):
@@ -284,11 +217,8 @@ def get_movie_category_slugs(genres_list: list) -> set:
 
 
 def get_movie_categories(genres_list: list) -> list:
-    """Trả về list dict category (multi-assignment)."""
     slugs = get_movie_category_slugs(genres_list)
-    # giữ thứ tự ưu tiên theo GENRE_CATEGORIES
-    ordered = [c for c in GENRE_CATEGORIES if c["slug"] in slugs]
-    return ordered
+    return [c for c in GENRE_CATEGORIES if c["slug"] in slugs]
 
 
 POSTER_PALETTES = [
@@ -304,6 +234,7 @@ POSTER_PALETTES = [
 
 
 def decorate_movie(d: dict) -> dict:
+    """Trang trí dict phim + thêm trường identity card (KHÔNG dùng ảnh poster)."""
     title = d.get("title") or ""
     d["title"] = title
     d["clean_title"] = clean_title(title) or title or "Untitled"
@@ -323,11 +254,6 @@ def decorate_movie(d: dict) -> dict:
     d["rating_count"] = int(float(d.get("rating_count") or 0))
 
     mid = int(d.get("movie_id") or 0)
-    poster_path = POSTER_PATHS.get(mid)
-    backdrop_path = BACKDROP_PATHS.get(mid)
-    d["poster_url"] = f"{TMDB_W500}{poster_path}" if poster_path else None
-    d["backdrop_url"] = f"{TMDB_ORIG}{backdrop_path}" if backdrop_path else None
-
     p_bg1, p_bg2, p_accent = POSTER_PALETTES[mid % len(POSTER_PALETTES)]
     d["poster_bg1"] = p_bg1
     d["poster_bg2"] = p_bg2
@@ -344,9 +270,35 @@ def decorate_movie(d: dict) -> dict:
     d.setdefault("tags", [])
     d.setdefault("imdb_id", None)
     d.setdefault("tmdb_id", None)
+
     words = [w for w in re.findall(r"[A-Za-z0-9]+", d["clean_title"]) if w]
     d["poster_initials"] = "".join(w[0].upper() for w in words[:2]) or "K"
     d["primary_genre_vn"] = d["genres_vn"][0] if d["genres_vn"] else "Phim"
+
+    # ================================================================
+    # IDENTITY CARD FIELDS (thay thế ảnh poster)
+    # 1. Mã định danh phim       -> identity_id / identity_id_padded
+    # 2. Thể loại phim           -> primary_genre_vn, genres_vn[:3]
+    # 3. Tên phim                -> clean_title
+    # 4. Điểm đánh giá           -> rating10, average_rating
+    # 5. Hành vi người dùng      -> identity_behavior (số lượt đánh giá)
+    # 6. Từ khóa mô tả           -> identity_keywords (tags/title words/genres)
+    # ================================================================
+    d["identity_id"] = f"#{mid}"
+    d["identity_id_padded"] = f"{mid:06d}"
+
+    tags_list = [t for t in (d.get("tags") or []) if t]
+    if tags_list:
+        keywords = tags_list[:4]
+    else:
+        title_words = [w.lower() for w in words if len(w) >= 3][:4]
+        keywords = title_words or [g.lower() for g in g_list[:4]]
+    d["identity_keywords"] = keywords
+
+    rc = d["rating_count"]
+    d["identity_behavior"] = f"{rc:,} lượt đánh giá" if rc > 0 else "Chưa có đánh giá"
+    d["identity_behavior_short"] = f"{rc:,} lượt" if rc > 0 else "0 lượt"
+
     return d
 
 
@@ -370,18 +322,16 @@ def enrich_fallback_movie(store: dict, movie_id: int):
 
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
-    )
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                             salt.encode("utf-8"), 120_000)
     return f"{salt}${dk.hex()}"
 
 
 def verify_password(password: str, stored: str) -> bool:
     try:
         salt, hexhash = stored.split("$", 1)
-        dk = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
-        )
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                 salt.encode("utf-8"), 120_000)
         return hmac.compare_digest(dk.hex(), hexhash)
     except Exception:
         return False
@@ -400,9 +350,8 @@ def parse_session_token(token: str):
         raw = base64.urlsafe_b64decode(token + pad).decode("utf-8")
         user_id_s, username, sig = raw.rsplit(":", 2)
         payload = f"{user_id_s}:{username}"
-        expected = hmac.new(
-            SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256
-        ).hexdigest()
+        expected = hmac.new(SESSION_SECRET, payload.encode("utf-8"),
+                            hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return None
         return {"user_id": int(user_id_s), "username": username}
@@ -447,12 +396,9 @@ def file_create_user(username: str, password_hash: str):
             return None, "Tên đăng nhập đã tồn tại."
         uid = int(data.get("next_user_id", 1))
         data["next_user_id"] = uid + 1
-        user = {
-            "user_id": uid,
-            "username": username.strip(),
-            "password_hash": password_hash,
-            "created_at": datetime.utcnow().strftime("%Y-%m-%d"),
-        }
+        user = {"user_id": uid, "username": username.strip(),
+                "password_hash": password_hash,
+                "created_at": datetime.utcnow().strftime("%Y-%m-%d")}
         data["users"][key] = user
         data["favorites"].setdefault(key, [])
         _write_user_store_unlocked(data)
@@ -489,11 +435,8 @@ def file_change_password(user_id: int, new_hash: str) -> bool:
 def file_delete_user(user_id: int) -> bool:
     with _user_file_lock:
         data = _read_user_store_unlocked()
-        target_key = None
-        for key, u in data["users"].items():
-            if int(u.get("user_id", -1)) == int(user_id):
-                target_key = key
-                break
+        target_key = next((k for k, u in data["users"].items()
+                          if int(u.get("user_id", -1)) == int(user_id)), None)
         if not target_key:
             return False
         data["users"].pop(target_key, None)
@@ -635,20 +578,17 @@ def build_pipeline() -> None:
     counts = ratings.groupby("movieId").size()
     valid_ids = counts[counts >= MIN_RATINGS_PER_MOVIE].index
     filtered = ratings[ratings["movieId"].isin(valid_ids)].copy()
-
     user_means = filtered.groupby("userId")["rating"].transform("mean")
     filtered["centered"] = (filtered["rating"] - user_means).astype("float32")
 
     movie_codes, movie_ids = pd.factorize(filtered["movieId"], sort=True)
     user_codes, _ = pd.factorize(filtered["userId"], sort=True)
 
-    matrix = csr_matrix(
-        (filtered["centered"].to_numpy(), (movie_codes, user_codes)),
-        shape=(len(movie_ids), int(user_codes.max()) + 1),
-        dtype=np.float32)
-    observed = csr_matrix(
-        (np.ones(len(filtered), dtype=np.int16), (movie_codes, user_codes)),
-        shape=matrix.shape, dtype=np.int16)
+    matrix = csr_matrix((filtered["centered"].to_numpy(), (movie_codes, user_codes)),
+                        shape=(len(movie_ids), int(user_codes.max()) + 1),
+                        dtype=np.float32)
+    observed = csr_matrix((np.ones(len(filtered), dtype=np.int16), (movie_codes, user_codes)),
+                          shape=matrix.shape, dtype=np.int16)
     movie_ids_array = movie_ids.to_numpy(dtype=np.int32)
 
     n_neighbors = min(CANDIDATE_K + 1, matrix.shape[0])
@@ -676,13 +616,10 @@ def build_pipeline() -> None:
         candidates.sort(key=lambda t: (t[1], t[2]), reverse=True)
         for rank, (target_movie_id, similarity, common) in enumerate(
                 candidates[:FINAL_K], start=1):
-            rows.append({
-                "movie_id": int(source_movie_id),
-                "similar_movie_id": target_movie_id,
-                "similarity": round(similarity, 6),
-                "common_raters": common,
-                "rank": rank,
-            })
+            rows.append({"movie_id": int(source_movie_id),
+                         "similar_movie_id": target_movie_id,
+                         "similarity": round(similarity, 6),
+                         "common_raters": common, "rank": rank})
 
     similarity_table = pd.DataFrame(rows)
     movie_table.to_csv(MOVIES_READY, index=False)
@@ -706,18 +643,15 @@ def load_db() -> None:
                     cur.execute(statement)
             cur.execute("TRUNCATE user_favorites, movie_tags, movie_links, "
                         "movie_similarities, movies;")
-            for table, fname in (
-                ("movies", MOVIES_READY),
-                ("movie_links", LINKS_READY),
-                ("movie_tags", TAGS_READY),
-                ("movie_similarities", SIMILARITIES_READY),
-            ):
+            for table, fname in (("movies", MOVIES_READY),
+                                 ("movie_links", LINKS_READY),
+                                 ("movie_tags", TAGS_READY),
+                                 ("movie_similarities", SIMILARITIES_READY)):
                 cols = {
                     "movies": "(movie_id, title, genres, average_rating, rating_count)",
                     "movie_links": "(movie_id, imdb_id, tmdb_id)",
                     "movie_tags": "(movie_id, tag, tag_count)",
-                    "movie_similarities":
-                        "(movie_id, similar_movie_id, similarity, common_raters, rank)",
+                    "movie_similarities": "(movie_id, similar_movie_id, similarity, common_raters, rank)",
                 }[table]
                 with cur.copy(f"COPY {table} {cols} FROM STDIN WITH (FORMAT CSV, HEADER TRUE)") as copy:
                     with open(fname, "r", encoding="utf-8") as src:
@@ -746,14 +680,12 @@ def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list:
     cm = rd["centered_by_movie"].get(movie_id)
     if not cm:
         return []
-    uc = rd["user_centered"]
-    norms = rd["norms"]
+    uc, norms = rd["user_centered"], rd["norms"]
     n1 = norms.get(movie_id, 0.0)
     if n1 <= 0:
         return []
 
-    dot = defaultdict(float)
-    common = defaultdict(int)
+    dot, common = defaultdict(float), defaultdict(int)
     for uid, r_c in cm.items():
         umap = uc.get(uid)
         if not umap:
@@ -775,21 +707,14 @@ def lazy_similar_for_movie(store: dict, movie_id: int, limit: int = 20) -> list:
         cos = dval / (n1 * n2)
         if not math.isfinite(cos):
             continue
-        weight = min(c / SIGNIFICANCE_THRESHOLD, 1.0)
-        final = cos * weight
+        final = cos * min(c / SIGNIFICANCE_THRESHOLD, 1.0)
         if final <= 0:
             continue
         candidates.append((int(other_mid), float(final), int(c)))
     candidates.sort(key=lambda t: (t[1], t[2]), reverse=True)
-    rows = []
-    for rank, (other_mid, sim, c) in enumerate(candidates[:limit], start=1):
-        rows.append({
-            "movie_id": other_mid,
-            "similar_movie_id": other_mid,
-            "similarity": round(sim, 6),
-            "common_raters": c,
-            "rank": rank,
-        })
+    rows = [{"movie_id": om, "similar_movie_id": om, "similarity": round(sim, 6),
+             "common_raters": c, "rank": rank}
+            for rank, (om, sim, c) in enumerate(candidates[:limit], start=1)]
     store["similarities"][movie_id] = rows
     return rows
 
@@ -815,9 +740,7 @@ def _load_ratings_data_into_store(store: dict) -> None:
         with RATINGS_SOURCE.open("r", encoding="utf-8", newline="") as f:
             for row in csv.DictReader(f):
                 try:
-                    uid = int(row["userId"])
-                    mid = int(row["movieId"])
-                    rating = float(row["rating"])
+                    uid, mid, rating = int(row["userId"]), int(row["movieId"]), float(row["rating"])
                 except Exception:
                     continue
                 if mid not in store["movies"]:
@@ -837,8 +760,7 @@ def _load_ratings_data_into_store(store: dict) -> None:
     valid_movies = {mid for mid, cnt in movie_counts.items() if cnt >= MIN_RATINGS_PER_MOVIE}
     user_means = {uid: sum(r.values()) / len(r.values())
                   for uid, r in user_ratings.items() if r}
-    user_centered = {}
-    centered_by_movie = {mid: {} for mid in valid_movies}
+    user_centered, centered_by_movie = {}, {mid: {} for mid in valid_movies}
     for uid, rmap in user_ratings.items():
         mean = user_means.get(uid, 0.0)
         uc = {}
@@ -850,17 +772,12 @@ def _load_ratings_data_into_store(store: dict) -> None:
             centered_by_movie[mid][uid] = c
         if uc:
             user_centered[uid] = uc
-    norms = {}
-    for mid, umap in centered_by_movie.items():
-        sq = sum(v * v for v in umap.values())
-        norms[mid] = math.sqrt(sq) if sq > 0 else 0.0
-    store["rating_data"] = {
-        "user_centered": user_centered,
-        "centered_by_movie": centered_by_movie,
-        "norms": norms,
-        "valid_movies": valid_movies,
-        "movie_counts": dict(movie_counts),
-    }
+    norms = {mid: math.sqrt(sum(v * v for v in umap.values())) if umap else 0.0
+             for mid, umap in centered_by_movie.items()}
+    store["rating_data"] = {"user_centered": user_centered,
+                            "centered_by_movie": centered_by_movie,
+                            "norms": norms, "valid_movies": valid_movies,
+                            "movie_counts": dict(movie_counts)}
 
 
 def _load_movies_from_source() -> dict:
@@ -874,13 +791,9 @@ def _load_movies_from_source() -> dict:
                     mid = int(row["movieId"])
                 except Exception:
                     continue
-                result[mid] = {
-                    "movie_id": mid,
-                    "title": row.get("title") or "",
-                    "genres": row.get("genres") or "",
-                    "average_rating": 0.0,
-                    "rating_count": 0,
-                }
+                result[mid] = {"movie_id": mid, "title": row.get("title") or "",
+                               "genres": row.get("genres") or "",
+                               "average_rating": 0.0, "rating_count": 0}
     except Exception as exc:
         print(f"[MovieMatch] WARN: read movies.csv failed: {exc}")
     return result
@@ -940,7 +853,6 @@ def _load_tags_from_source() -> dict:
 
 def build_fallback_store() -> dict:
     movies_by_id, links_by_id, tags_by_id, similar_by_id = {}, {}, {}, {}
-
     try:
         if MOVIES_READY.exists():
             with MOVIES_READY.open("r", encoding="utf-8", newline="") as f:
@@ -950,8 +862,7 @@ def build_fallback_store() -> dict:
                     except Exception:
                         continue
                     movies_by_id[mid] = {
-                        "movie_id": mid,
-                        "title": row.get("title") or "",
+                        "movie_id": mid, "title": row.get("title") or "",
                         "genres": row.get("genres") or "",
                         "average_rating": float(row.get("average_rating") or 0),
                         "rating_count": int(float(row.get("rating_count") or 0)),
@@ -997,8 +908,7 @@ def build_fallback_store() -> dict:
                         continue
                     similar_by_id.setdefault(mid, []).append({
                         "movie_id": smid, "similar_movie_id": smid,
-                        "similarity": sim, "common_raters": common, "rank": rank,
-                    })
+                        "similarity": sim, "common_raters": common, "rank": rank})
             for mid in similar_by_id:
                 similar_by_id[mid].sort(key=lambda r: r["rank"])
     except Exception as exc:
@@ -1014,10 +924,8 @@ def build_fallback_store() -> dict:
     if source_tags and len(source_tags) > len(tags_by_id):
         tags_by_id = source_tags
 
-    store = {
-        "movies": movies_by_id, "links": links_by_id,
-        "tags": tags_by_id, "similarities": similar_by_id, "rating_data": None,
-    }
+    store = {"movies": movies_by_id, "links": links_by_id,
+             "tags": tags_by_id, "similarities": similar_by_id, "rating_data": None}
     if RATINGS_SOURCE.exists() and movies_by_id:
         _load_ratings_data_into_store(store)
 
@@ -1031,8 +939,7 @@ def build_fallback_store() -> dict:
     print(f"[MovieMatch] INFO: Fallback store: {total_movies:,} movies, "
           f"{len(links_by_id):,} links, {len(tags_by_id):,} tagged, "
           f"{len(similar_by_id):,} similar lists.")
-    print("[MovieMatch] INFO: Phân loại 12 thể loại (multi-assignment 11 nhóm đầu "
-          "+ Documentary & Other là leftover):")
+    print("[MovieMatch] INFO: Phân loại 12 thể loại:")
     for c in GENRE_CATEGORIES:
         print(f"    {c['name']:<28s} {cat_counts.get(c['slug'], 0):>6,}")
     return store
@@ -1063,10 +970,8 @@ def create_app():
     csv_movie_count = _count_csv_movies()
     RUNTIME["csv_movie_count"] = csv_movie_count
 
-    engine_kwargs = {
-        "pool_pre_ping": True, "pool_size": 2, "max_overflow": 1,
-        "pool_timeout": 10, "pool_recycle": 300,
-    }
+    engine_kwargs = {"pool_pre_ping": True, "pool_size": 2, "max_overflow": 1,
+                     "pool_timeout": 10, "pool_recycle": 300}
     if DATABASE_URL.startswith("postgresql"):
         engine_kwargs["connect_args"] = {"connect_timeout": 5}
     engine = create_engine(DATABASE_URL, **engine_kwargs)
@@ -1103,20 +1008,11 @@ def create_app():
     if not RUNTIME["db_ready"]:
         ensure_store()
 
-    def get_db():
-        db = SessionLocal()
-        try:
-            yield db
-        finally:
-            db.close()
-
     def safe_next(next_url):
         if not next_url:
             return "/"
         n = next_url.strip()
-        if n.startswith("/") and not n.startswith("//"):
-            return n
-        return "/"
+        return n if n.startswith("/") and not n.startswith("//") else "/"
 
     def pagination_pages(page: int, total_pages: int) -> list:
         if total_pages <= 7:
@@ -1146,12 +1042,8 @@ def create_app():
                     g_list = [g for g in (g_str or "").split("|") if g]
                     for slug in get_movie_category_slugs(g_list):
                         counts[slug] = counts.get(slug, 0) + 1
-                out = []
-                for c in GENRE_CATEGORIES:
-                    item = dict(c)
-                    item["count"] = counts.get(c["slug"], 0)
-                    item["url"] = c["slug"]
-                    out.append(item)
+                out = [dict(c, count=counts.get(c["slug"], 0), url=c["slug"])
+                       for c in GENRE_CATEGORIES]
                 RUNTIME["genres_cache"] = out
                 return out
             except Exception as exc:
@@ -1160,12 +1052,8 @@ def create_app():
         for m in store["movies"].values():
             for slug in (m.get("_category_slugs") or set()):
                 counts[slug] = counts.get(slug, 0) + 1
-        out = []
-        for c in GENRE_CATEGORIES:
-            item = dict(c)
-            item["count"] = counts.get(c["slug"], 0)
-            item["url"] = c["slug"]
-            out.append(item)
+        out = [dict(c, count=counts.get(c["slug"], 0), url=c["slug"])
+               for c in GENRE_CATEGORIES]
         RUNTIME["genres_cache"] = out
         return out
 
@@ -1185,9 +1073,7 @@ def create_app():
         parts = []
         for i, tok in enumerate(tokens):
             k = f"{prefix}{i}"
-            parts.append(
-                f"(genres = :{k}e OR genres LIKE :{k}s OR genres LIKE :{k}b OR genres LIKE :{k}m)"
-            )
+            parts.append(f"(genres = :{k}e OR genres LIKE :{k}s OR genres LIKE :{k}b OR genres LIKE :{k}m)")
             params[f"{k}e"] = tok
             params[f"{k}s"] = f"{tok}|%"
             params[f"{k}b"] = f"%|{tok}"
@@ -1195,8 +1081,6 @@ def create_app():
         return "(" + " OR ".join(parts) + ")"
 
     def add_category_clause(cat: dict, params: dict, prefix: str) -> str:
-        """Multi-assignment cho 11 nhóm chính.
-        Documentary & Other = phim KHÔNG khớp bất kỳ raw genre nào trong 11 nhóm."""
         if cat["slug"] == "documentary-other":
             all_g = sorted(ALL_MATCHED_RAW_GENRES)
             inner = build_genre_match(all_g, params, prefix + "all")
@@ -1207,10 +1091,9 @@ def create_app():
         if not movie_ids:
             return {}
         try:
-            stmt = text(
-                "SELECT movie_id, tag FROM movie_tags "
-                "WHERE movie_id IN :ids ORDER BY movie_id ASC, tag_count DESC"
-            ).bindparams(bindparam("ids", expanding=True))
+            stmt = text("SELECT movie_id, tag FROM movie_tags "
+                        "WHERE movie_id IN :ids ORDER BY movie_id ASC, tag_count DESC"
+                        ).bindparams(bindparam("ids", expanding=True))
             res = {}
             for row in db.execute(stmt, {"ids": list(movie_ids)}).mappings().all():
                 mid = int(row["movie_id"])
@@ -1228,34 +1111,28 @@ def create_app():
         tags_map = fetch_tags_db(db, ids)
         links_map = {}
         try:
-            stmt = text(
-                "SELECT movie_id, imdb_id, tmdb_id FROM movie_links "
-                "WHERE movie_id IN :ids"
-            ).bindparams(bindparam("ids", expanding=True))
+            stmt = text("SELECT movie_id, imdb_id, tmdb_id FROM movie_links "
+                        "WHERE movie_id IN :ids").bindparams(bindparam("ids", expanding=True))
             for r in db.execute(stmt, {"ids": ids}).mappings().all():
-                links_map[int(r["movie_id"])] = {
-                    "imdb_id": r["imdb_id"], "tmdb_id": r["tmdb_id"]}
+                links_map[int(r["movie_id"])] = {"imdb_id": r["imdb_id"], "tmdb_id": r["tmdb_id"]}
         except Exception as exc:
             print(f"[MovieMatch] WARN: fetch links failed: {exc}")
         out = []
         for r in rows:
             mid = int(r["movie_id"])
             link = links_map.get(mid, {})
-            d = {
-                "movie_id": mid,
-                "title": r["title"] or "",
+            out.append(decorate_movie({
+                "movie_id": mid, "title": r["title"] or "",
                 "genres": r["genres"] or "",
                 "average_rating": r["average_rating"] or 0,
                 "rating_count": r["rating_count"] or 0,
                 "imdb_id": link.get("imdb_id"),
                 "tmdb_id": link.get("tmdb_id"),
                 "tags": tags_map.get(mid, []),
-            }
-            out.append(decorate_movie(d))
+            }))
         return out
 
-    def fallback_list_movies(q: str, category_slug: str, sort: str,
-                             page: int, page_size: int):
+    def fallback_list_movies(q, category_slug, sort, page, page_size):
         store = ensure_store()
         ql = (q or "").strip().lower()
         cat_slug = (category_slug or "").strip()
@@ -1283,26 +1160,19 @@ def create_app():
             filtered.sort(key=lambda m: m.get("_title_lower") or "", reverse=True)
         else:
             filtered.sort(key=lambda m: (int(m.get("rating_count") or 0),
-                                         float(m.get("average_rating") or 0)),
-                          reverse=True)
+                                         float(m.get("average_rating") or 0)), reverse=True)
         total = len(filtered)
         start = (page - 1) * page_size
-        items = []
-        for m in filtered[start:start + page_size]:
-            item = enrich_fallback_movie(store, int(m["movie_id"]))
-            if item:
-                items.append(item)
-        return items, total
+        return [enrich_fallback_movie(store, int(m["movie_id"]))
+                for m in filtered[start:start + page_size]], total
 
-    def list_movies_service(db, q: str = "", category_slug: str = "",
-                            sort: str = "count_desc", page: int = 1,
-                            page_size: int = 24):
+    def list_movies_service(db, q="", category_slug="", sort="count_desc",
+                            page=1, page_size=24):
         page = max(1, int(page))
         page_size = max(1, min(100, int(page_size)))
         if RUNTIME["db_ready"]:
             try:
-                where = ["1=1"]
-                params = {}
+                where, params = ["1=1"], {}
                 if q and q.strip():
                     where.append("LOWER(title) LIKE LOWER(:pattern)")
                     params["pattern"] = f"%{q.strip()}%"
@@ -1313,9 +1183,8 @@ def create_app():
                     where.append(add_category_clause(cat, params, "c"))
                 where_sql = " AND ".join(where)
                 order_sql = SORT_SQL.get(sort, SORT_SQL["count_desc"])
-                total = int(db.execute(
-                    text(f"SELECT COUNT(*) FROM movies WHERE {where_sql}"),
-                    dict(params)).scalar() or 0)
+                total = int(db.execute(text(f"SELECT COUNT(*) FROM movies WHERE {where_sql}"),
+                                       dict(params)).scalar() or 0)
                 sel_params = dict(params)
                 sel_params["limit"] = page_size
                 sel_params["offset"] = (page - 1) * page_size
@@ -1325,7 +1194,7 @@ def create_app():
                     "LIMIT :limit OFFSET :offset"), sel_params).mappings().all()
                 return db_enrich_movies(db, rows), total
             except Exception as exc:
-                print(f"[MovieMatch] WARN: DB list failed, fallback: {exc}")
+                print(f"[MovieMatch] WARN: DB list failed: {exc}")
         return fallback_list_movies(q, category_slug, sort, page, page_size)
 
     def get_movie_service(db, movie_id: int):
@@ -1342,8 +1211,7 @@ def create_app():
                     return None
                 tags_map = fetch_tags_db(db, [movie_id])
                 return decorate_movie({
-                    "movie_id": int(row["movie_id"]),
-                    "title": row["title"] or "",
+                    "movie_id": int(row["movie_id"]), "title": row["title"] or "",
                     "genres": row["genres"] or "",
                     "average_rating": row["average_rating"] or 0,
                     "rating_count": row["rating_count"] or 0,
@@ -1352,8 +1220,7 @@ def create_app():
                 })
             except Exception as exc:
                 print(f"[MovieMatch] WARN: DB get movie failed: {exc}")
-        store = ensure_store()
-        return enrich_fallback_movie(store, movie_id)
+        return enrich_fallback_movie(ensure_store(), movie_id)
 
     def fallback_get_similar(movie_id: int, limit: int = 20) -> list:
         store = ensure_store()
@@ -1409,10 +1276,9 @@ def create_app():
             return []
         if RUNTIME["db_ready"]:
             try:
-                stmt = text(
-                    "SELECT movie_id, title, genres, average_rating, rating_count "
-                    "FROM movies WHERE movie_id IN :ids"
-                ).bindparams(bindparam("ids", expanding=True))
+                stmt = text("SELECT movie_id, title, genres, average_rating, rating_count "
+                            "FROM movies WHERE movie_id IN :ids"
+                            ).bindparams(bindparam("ids", expanding=True))
                 rows = db.execute(stmt, {"ids": clean_ids}).mappings().all()
                 items = db_enrich_movies(db, rows)
                 by_id = {int(m["movie_id"]): m for m in items}
@@ -1420,8 +1286,7 @@ def create_app():
             except Exception as exc:
                 print(f"[MovieMatch] WARN: DB get movies by ids failed: {exc}")
         store = ensure_store()
-        return [enrich_fallback_movie(store, mid) for mid in clean_ids
-                if enrich_fallback_movie(store, mid)]
+        return [e for mid in clean_ids if (e := enrich_fallback_movie(store, mid))]
 
     def get_current_user(request: Request, db):
         token = request.cookies.get("mm_session")
@@ -1435,8 +1300,7 @@ def create_app():
                 row = db.execute(text(
                     "SELECT user_id, username, created_at FROM app_users "
                     "WHERE user_id = :uid AND LOWER(username) = LOWER(:u)"
-                ), {"uid": parsed["user_id"], "u": parsed["username"]}
-                ).mappings().first()
+                ), {"uid": parsed["user_id"], "u": parsed["username"]}).mappings().first()
                 if row:
                     return {"user_id": int(row["user_id"]), "username": row["username"],
                             "created_at": str(row["created_at"])[:10], "source": "db"}
@@ -1501,14 +1365,12 @@ def create_app():
     def change_password_service(db, user: dict, current_pw: str, new_pw: str):
         if user.get("source") == "db":
             try:
-                row = db.execute(text(
-                    "SELECT password_hash FROM app_users WHERE user_id = :u"
-                ), {"u": user["user_id"]}).mappings().first()
+                row = db.execute(text("SELECT password_hash FROM app_users WHERE user_id = :u"),
+                                 {"u": user["user_id"]}).mappings().first()
                 if not row or not verify_password(current_pw, row["password_hash"]):
                     return "Mật khẩu hiện tại không đúng."
-                db.execute(text(
-                    "UPDATE app_users SET password_hash = :p WHERE user_id = :u"
-                ), {"p": hash_password(new_pw), "u": user["user_id"]})
+                db.execute(text("UPDATE app_users SET password_hash = :p WHERE user_id = :u"),
+                           {"p": hash_password(new_pw), "u": user["user_id"]})
                 db.commit()
                 return None
             except Exception:
@@ -1523,9 +1385,8 @@ def create_app():
     def delete_account_service(db, user: dict, password: str):
         if user.get("source") == "db":
             try:
-                row = db.execute(text(
-                    "SELECT password_hash FROM app_users WHERE user_id = :u"
-                ), {"u": user["user_id"]}).mappings().first()
+                row = db.execute(text("SELECT password_hash FROM app_users WHERE user_id = :u"),
+                                 {"u": user["user_id"]}).mappings().first()
                 if not row or not verify_password(password, row["password_hash"]):
                     return "Mật khẩu xác nhận không đúng."
                 db.execute(text("DELETE FROM app_users WHERE user_id = :u"),
@@ -1558,26 +1419,22 @@ def create_app():
     def toggle_favorite_service(db, user: dict, movie_id: int):
         if user.get("source") == "db":
             try:
-                mid = int(movie_id)
-                uid = int(user["user_id"])
+                mid, uid = int(movie_id), int(user["user_id"])
                 exists = db.execute(text(
                     "SELECT 1 FROM user_favorites WHERE user_id = :u AND movie_id = :m"
                 ), {"u": uid, "m": mid}).first()
                 if exists:
-                    db.execute(text(
-                        "DELETE FROM user_favorites WHERE user_id = :u AND movie_id = :m"
-                    ), {"u": uid, "m": mid})
+                    db.execute(text("DELETE FROM user_favorites WHERE user_id = :u AND movie_id = :m"),
+                               {"u": uid, "m": mid})
                     favorited = False
                 else:
-                    db.execute(text(
-                        "INSERT INTO user_favorites (user_id, movie_id) "
-                        "VALUES (:u, :m) ON CONFLICT DO NOTHING"
-                    ), {"u": uid, "m": mid})
+                    db.execute(text("INSERT INTO user_favorites (user_id, movie_id) "
+                                    "VALUES (:u, :m) ON CONFLICT DO NOTHING"),
+                               {"u": uid, "m": mid})
                     favorited = True
                 db.commit()
-                cnt = int(db.execute(text(
-                    "SELECT COUNT(*) FROM user_favorites WHERE user_id = :u"
-                ), {"u": uid}).scalar() or 0)
+                cnt = int(db.execute(text("SELECT COUNT(*) FROM user_favorites WHERE user_id = :u"),
+                                     {"u": uid}).scalar() or 0)
                 return favorited, cnt
             except Exception as exc:
                 db.rollback()
@@ -1585,9 +1442,9 @@ def create_app():
                 return False, 0
         return file_toggle_favorite(user["user_id"], user["username"], int(movie_id))
 
-    # ------------------------------------------------------------------
+    # =====================================================================
     # TEMPLATES
-    # ------------------------------------------------------------------
+    # =====================================================================
     BASE_HTML = r"""<!doctype html>
 <html lang="vi">
 <head>
@@ -1595,7 +1452,7 @@ def create_app():
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}KRYZON — Purple Cinema{% endblock %}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800&family=JetBrains+Mono:wght@600;700&display=swap" rel="stylesheet">
   <style>
     :root { --white:#fff; --bg:#F5F3FF; --primary:#7C3AED; --light:#A78BFA;
             --dark:#312E81; --muted:#5B568A; --border:rgba(49,46,129,0.13); }
@@ -1659,15 +1516,20 @@ def create_app():
                   margin:0; color:var(--dark); letter-spacing:-0.5px; }
     .page-title span { color:var(--primary); }
     .page-sub { color:var(--muted); font-size:13px; margin-top:6px; }
-    .hero-frame { position:relative; border-radius:20px; overflow:hidden; background:var(--dark);
-                  box-shadow:0 24px 60px rgba(49,46,129,.24); border:1px solid rgba(167,139,250,.35); }
-    .hero-slides { position:relative; min-height:540px; }
+
+    /* ============ HERO ============ */
+    .hero-frame { position:relative; border-radius:20px; overflow:hidden;
+                  box-shadow:0 24px 60px rgba(49,46,129,.24);
+                  border:1px solid rgba(167,139,250,.35); }
+    .hero-slides { position:relative; min-height:560px; }
     .hero-slide { position:absolute; inset:0; opacity:0; visibility:hidden;
                   transition:opacity .65s ease; display:grid;
                   grid-template-columns:1.15fr .85fr; align-items:center; padding:48px 58px;
                   background-color:var(--dark);
-                  background-image:linear-gradient(90deg, rgba(49,46,129,.97) 0%, rgba(49,46,129,.88) 45%, rgba(124,58,237,.45) 80%, rgba(49,46,129,.92) 100%), var(--hero-bg, radial-gradient(circle at 70% 50%, #7C3AED 0%, #312E81 65%, #1f1c58 100%));
-                  background-size:cover; background-position:center; }
+                  background-image:
+                    radial-gradient(circle at 15% 20%, rgba(167,139,250,.35), transparent 45%),
+                    radial-gradient(circle at 85% 80%, rgba(124,58,237,.5), transparent 45%),
+                    linear-gradient(135deg, #1a1846 0%, var(--dark) 45%, var(--primary) 100%); }
     .hero-slide.active { opacity:1; visibility:visible; z-index:2; }
     .hero-content { position:relative; z-index:3; max-width:580px; }
     .hero-badge { display:inline-block; padding:5px 12px; border-radius:999px;
@@ -1676,10 +1538,9 @@ def create_app():
     .hero-title { font-family:Poppins,Inter,sans-serif; font-size:clamp(36px,4.8vw,60px);
                   line-height:1.04; font-weight:800; letter-spacing:-1.2px; margin:0 0 18px; color:var(--white); }
     .hero-title span { color:#C4B5FD; }
-    .hero-desc { color:#E3DEFF; font-size:14px; line-height:1.68; margin:0 0 22px;
-                 max-width:520px; }
-    .hero-stats { display:flex; flex-wrap:wrap; gap:18px; margin-bottom:26px; font-size:12.5px;
-                  color:#F5F3FF; font-weight:500; }
+    .hero-desc { color:#E3DEFF; font-size:14px; line-height:1.68; margin:0 0 22px; max-width:520px; }
+    .hero-stats { display:flex; flex-wrap:wrap; gap:18px; margin-bottom:26px;
+                  font-size:12.5px; color:#F5F3FF; font-weight:500; }
     .hero-buttons { display:flex; gap:12px; flex-wrap:wrap; }
     .btn-primary { display:inline-flex; align-items:center; justify-content:center; gap:8px;
                    background:var(--primary); color:var(--white); text-decoration:none;
@@ -1693,26 +1554,45 @@ def create_app():
                    font-size:11.5px; font-weight:800; letter-spacing:.5px; cursor:pointer; }
     .btn-outline:hover { background:var(--white); color:var(--dark); }
     .btn-primary.small, .btn-outline.small { padding:9px 15px; font-size:11px; }
-    .hero-art { position:relative; z-index:2; height:100%; display:flex; align-items:center;
-                justify-content:center; }
-    .hero-portal { position:absolute; width:420px; height:420px; border-radius:50%;
-                   border:10px solid rgba(167,139,250,0.18); }
-    .hero-poster-card { position:relative; width:270px; aspect-ratio:2/3; border-radius:14px;
-                        overflow:hidden; transform:rotate(2deg);
-                        box-shadow:0 28px 60px rgba(0,0,0,.48), 0 0 0 3px var(--light);
-                        background:linear-gradient(160deg, var(--primary), var(--dark)); }
-    .hero-poster-css { position:absolute; inset:0; display:flex; flex-direction:column;
-                       justify-content:flex-end; padding:22px;
-                       background:radial-gradient(circle at 30% 20%, rgba(167,139,250,.5), transparent 50%), linear-gradient(155deg, var(--primary), var(--dark) 75%);
-                       font-family:Poppins,Inter,sans-serif; font-weight:800; font-size:22px;
-                       line-height:1.1; color:var(--white); text-shadow:0 2px 12px rgba(0,0,0,.45); }
-    .hero-poster-card img { position:absolute; inset:0; width:100%; height:100%;
-                             object-fit:cover; z-index:2; }
+
+    /* HERO IDENTITY CARD (thay cho poster) */
+    .hero-art { position:relative; z-index:2; height:100%; display:flex;
+                align-items:center; justify-content:center; }
+    .hero-identity { position:relative; width:100%; max-width:380px;
+                     padding:26px 24px; border-radius:18px;
+                     background:linear-gradient(160deg, rgba(124,58,237,.9), rgba(49,46,129,.95));
+                     border:1.5px solid rgba(167,139,250,.55);
+                     box-shadow:0 28px 60px rgba(0,0,0,.48), 0 0 0 4px rgba(167,139,250,.15);
+                     color:#fff; }
+    .hi-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+    .hi-id { font-family:'JetBrains Mono', monospace; font-size:12px; font-weight:700;
+             color:#DDD6FE; background:rgba(0,0,0,.35); padding:4px 10px; border-radius:6px; }
+    .hi-genre-pill { font-size:9.5px; font-weight:700; text-transform:uppercase;
+                     letter-spacing:.6px; color:#312E81; background:#C4B5FD;
+                     padding:4px 10px; border-radius:999px; }
+    .hi-initials { font-family:Poppins,Inter,sans-serif; font-size:72px; font-weight:800;
+                   letter-spacing:-3px; line-height:1; opacity:.35; text-align:center;
+                   margin:6px 0 10px; }
+    .hi-title { font-family:Poppins,Inter,sans-serif; font-size:20px; font-weight:800;
+                line-height:1.15; text-align:center; margin-bottom:18px;
+                text-shadow:0 2px 10px rgba(0,0,0,.4); }
+    .hi-row { display:flex; justify-content:space-between; gap:12px;
+              padding:8px 0; border-bottom:1px dashed rgba(255,255,255,.18);
+              font-size:11.5px; }
+    .hi-row:last-child { border-bottom:0; }
+    .hi-label { color:#C4B5FD; font-weight:600; text-transform:uppercase;
+                letter-spacing:.5px; font-size:9.5px; flex-shrink:0; }
+    .hi-value { color:#fff; font-weight:700; text-align:right; }
+    .hi-kws { display:flex; flex-wrap:wrap; gap:4px; justify-content:flex-end; }
+    .hi-kw { font-family:'JetBrains Mono', monospace; font-size:9.5px;
+             background:rgba(0,0,0,.3); padding:2px 7px; border-radius:4px; color:#E9D5FF; }
+
     .hero-dots { position:absolute; bottom:20px; left:50%; transform:translateX(-50%);
                  display:flex; gap:9px; z-index:8; }
     .hero-dot { width:8px; height:8px; border-radius:999px; border:0; padding:0;
                 background:rgba(255,255,255,.4); cursor:pointer; }
     .hero-dot.active { width:22px; background:var(--light); }
+
     .section { margin-top:44px; }
     .section-head { display:flex; justify-content:space-between; align-items:flex-end;
                     gap:16px; margin-bottom:18px; }
@@ -1720,46 +1600,63 @@ def create_app():
                      margin:0; color:var(--dark); }
     .section-title span { color:var(--primary); }
     .see-all { color:var(--primary); text-decoration:none; font-size:12.5px; font-weight:700; }
+
+    /* ============ MOVIE GRID + IDENTITY CARD ============ */
     .movie-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(168px, 1fr));
                   gap:22px 16px; }
     .movie-card { min-width:0; }
-    .poster-wrap { position:relative; aspect-ratio:2/3; border-radius:12px; overflow:hidden;
-                   background:var(--dark); border:1px solid rgba(124,58,237,.25);
-                   box-shadow:0 8px 24px rgba(49,46,129,.14); }
-    .movie-card:hover .poster-wrap { transform:translateY(-5px); border-color:var(--primary); }
-    .poster-css { position:absolute; inset:0; display:flex; flex-direction:column;
-                  justify-content:space-between; padding:13px;
-                  background:radial-gradient(circle at 25% 20%, rgba(255,255,255,.22), transparent 48%), linear-gradient(160deg, var(--p-bg1,#7C3AED) 0%, var(--p-bg2,#312E81) 80%);
-                  color:var(--white); font-family:Poppins,Inter,sans-serif; }
-    .poster-top { display:flex; justify-content:space-between; align-items:flex-start; }
-    .poster-genre-tag { font-size:8.5px; color:#EDE9FE; background:rgba(49,46,129,.65);
-                        padding:3px 7px; border-radius:999px; text-transform:uppercase;
-                        letter-spacing:.5px; border:1px solid rgba(167,139,250,.4); }
-    .poster-initials { font-size:44px; font-weight:800; opacity:.24; line-height:1;
-                       align-self:center; margin-top:12px; }
-    .poster-bottom strong { display:block; font-size:13px; line-height:1.2; color:#fff;
-                            text-shadow:0 2px 6px rgba(0,0,0,.5);
-                            display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
-                            overflow:hidden; }
-    .poster-bottom span { display:block; font-size:9.5px; color:#DDD6FE; margin-top:4px; }
-    .poster-img { position:absolute; inset:0; width:100%; height:100%;
-                  object-fit:cover; z-index:2; }
-    .rating-badge { position:absolute; top:8px; left:8px; z-index:4;
-                    background:rgba(49,46,129,0.92); color:var(--white);
-                    border:1px solid rgba(167,139,250,.5); border-radius:6px;
-                    padding:3px 7px; font-size:10.5px; font-weight:700; }
+    .identity-wrap { position:relative; aspect-ratio:2/3; border-radius:12px; overflow:hidden;
+                     background:var(--dark); border:1px solid rgba(124,58,237,.25);
+                     box-shadow:0 8px 24px rgba(49,46,129,.14);
+                     transition:transform .2s, border-color .2s, box-shadow .2s; }
+    .movie-card:hover .identity-wrap { transform:translateY(-5px); border-color:var(--primary);
+                                        box-shadow:0 16px 36px rgba(49,46,129,.24); }
+    .identity-visual { position:absolute; inset:0; display:flex; flex-direction:column;
+                       padding:11px;
+                       background:
+                         radial-gradient(circle at 25% 15%, rgba(255,255,255,.22), transparent 48%),
+                         radial-gradient(circle at 80% 85%, rgba(167,139,250,.35), transparent 52%),
+                         linear-gradient(160deg, var(--p-bg1,#7C3AED) 0%, var(--p-bg2,#312E81) 82%);
+                       color:var(--white); }
+    .id-top { display:flex; justify-content:space-between; align-items:flex-start;
+              gap:6px; margin-bottom:4px; }
+    .id-code { font-family:'JetBrains Mono',monospace; font-size:9px; font-weight:700;
+               color:#E9D5FF; background:rgba(0,0,0,.38); padding:3px 6px; border-radius:4px;
+               letter-spacing:.2px; white-space:nowrap; }
+    .id-genre { font-size:8px; font-weight:700; text-transform:uppercase;
+                letter-spacing:.4px; color:#fff; background:rgba(49,46,129,.75);
+                padding:3px 6px; border-radius:999px; border:1px solid rgba(167,139,250,.45);
+                text-align:right; line-height:1.15; max-width:58%;
+                overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .id-initials { flex:1; display:flex; align-items:center; justify-content:center;
+                   font-family:Poppins,Inter,sans-serif; font-size:52px; font-weight:800;
+                   letter-spacing:-2.5px; opacity:.32; line-height:1; margin:4px 0; }
+    .id-title { font-family:Poppins,Inter,sans-serif; font-size:12px; font-weight:800;
+                line-height:1.18; color:#fff; text-shadow:0 2px 6px rgba(0,0,0,.5);
+                display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+                overflow:hidden; margin-bottom:6px; }
+    .id-meta { display:flex; justify-content:space-between; align-items:center; gap:5px;
+               font-size:9px; color:#DDD6FE; margin-bottom:5px; }
+    .id-rating { font-weight:800; color:#fff; }
+    .id-behavior { font-weight:500; opacity:.85; white-space:nowrap; }
+    .id-keywords { display:flex; flex-wrap:wrap; gap:3px; min-height:11px; }
+    .id-kw { font-family:'JetBrains Mono',monospace; font-size:7.5px;
+             background:rgba(0,0,0,.3); color:#E9D5FF; padding:2px 4px;
+             border-radius:3px; max-width:100%; overflow:hidden;
+             text-overflow:ellipsis; white-space:nowrap; }
     .fav-btn { position:absolute; top:8px; right:8px; z-index:5; width:30px; height:30px;
                border-radius:50%; border:1px solid rgba(255,255,255,.35);
                background:rgba(49,46,129,0.82); color:var(--white); display:grid;
                place-items:center; cursor:pointer; font-size:14px; line-height:1; padding:0; }
     .fav-btn:hover { background:var(--primary); transform:scale(1.06); }
-    .fav-btn.active { background:var(--primary); border-color:var(--white); }
+    .fav-btn.active { background:var(--primary); border-color:var(--white);
+                      box-shadow:0 0 14px rgba(124,58,237,.7); }
     .poster-overlay { position:absolute; inset:0; z-index:3; display:flex;
                       align-items:center; justify-content:center;
-                      background:linear-gradient(0deg, rgba(49,46,129,.78), rgba(124,58,237,.18));
+                      background:linear-gradient(0deg, rgba(49,46,129,.85), rgba(124,58,237,.3));
                       color:var(--white); text-decoration:none; font-size:11px;
                       font-weight:700; letter-spacing:.5px; opacity:0; transition:opacity .2s; }
-    .poster-wrap:hover .poster-overlay { opacity:1; }
+    .identity-wrap:hover .poster-overlay { opacity:1; }
     .movie-card-body { padding:10px 2px 0; }
     .movie-title { display:block; color:var(--dark); font-weight:700; font-size:13px;
                    line-height:1.3; text-decoration:none; white-space:nowrap;
@@ -1771,6 +1668,8 @@ def create_app():
                   color:var(--dark); background:var(--bg); border:1px solid var(--light);
                   border-radius:6px; cursor:pointer; font-family:inherit; }
     .btn-remove:hover { background:var(--primary); color:var(--white); }
+
+    /* GENRES */
     .genre-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr));
                   gap:16px; }
     .genre-card { position:relative; padding:22px; border-radius:14px; text-decoration:none;
@@ -1783,6 +1682,8 @@ def create_app():
     .genre-card h3 { font-family:Poppins,Inter,sans-serif; font-size:18px; margin:0 0 5px; }
     .genre-card .raw { font-size:10.5px; text-transform:uppercase; letter-spacing:.6px; opacity:.8; }
     .genre-card .count { margin-top:14px; font-size:12px; font-weight:800; }
+
+    /* FILTER + TABLE */
     .filter-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center;
                   margin:16px 0 18px; padding:14px 16px; background:var(--white);
                   border:1px solid var(--border); border-radius:14px; }
@@ -1799,13 +1700,27 @@ def create_app():
                      text-transform:uppercase; }
     .data-table td { padding:11px 14px; border-bottom:1px solid var(--border); }
     .data-table tr:hover td { background:var(--bg); }
-    .table-title-cell { display:flex; align-items:center; gap:10px; min-width:240px; }
-    .mini-poster { width:42px; height:60px; border-radius:6px; overflow:hidden;
-                   position:relative; flex-shrink:0; background:var(--dark); }
-    .mini-poster .poster-css { padding:5px; }
-    .mini-poster .poster-css strong { font-size:8.5px; }
-    .mini-poster img { position:absolute; inset:0; width:100%; height:100%;
-                       object-fit:cover; z-index:2; }
+    .table-title-cell { display:flex; align-items:center; gap:10px; min-width:260px; }
+
+    /* MINI IDENTITY (thay cho mini-poster trong bảng) */
+    .mini-identity { width:52px; height:72px; border-radius:8px; overflow:hidden;
+                     flex-shrink:0; background:
+                       radial-gradient(circle at 30% 20%, rgba(255,255,255,.25), transparent 55%),
+                       linear-gradient(160deg, var(--p-bg1,#7C3AED), var(--p-bg2,#312E81));
+                     display:flex; flex-direction:column; align-items:center;
+                     justify-content:center; gap:2px; color:#fff;
+                     font-family:Poppins,Inter,sans-serif;
+                     border:1px solid rgba(124,58,237,.35); position:relative; }
+    .mi-code { position:absolute; top:3px; left:0; right:0; text-align:center;
+               font-family:'JetBrains Mono',monospace; font-size:7px; font-weight:700;
+               color:#DDD6FE; letter-spacing:0; }
+    .mi-initials { font-size:20px; font-weight:800; letter-spacing:-1.2px;
+                   line-height:1; text-shadow:0 2px 6px rgba(0,0,0,.5); }
+    .mi-genre { font-size:6.5px; text-transform:uppercase; letter-spacing:.3px;
+                opacity:.8; text-align:center; padding:0 3px;
+                overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+                max-width:100%; }
+
     .table-title-cell a { color:var(--dark); font-weight:700; text-decoration:none; }
     .table-title-cell a:hover { color:var(--primary); }
     .table-sub { color:var(--muted); font-size:11px; margin-top:3px; }
@@ -1817,36 +1732,75 @@ def create_app():
     .tag-chip { background:var(--bg); color:var(--primary); border:1px solid rgba(167,139,250,.45); }
     .link-chip { color:var(--primary); text-decoration:none; font-size:11px;
                  margin-right:8px; font-weight:700; }
+    .action-btns { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+    .btn-outline-small { display:inline-flex; align-items:center; justify-content:center;
+                         padding:6px 10px; border-radius:6px; font-size:11px;
+                         text-decoration:none; border:1px solid var(--light);
+                         color:var(--dark); background:var(--white); font-weight:600; }
+    .btn-outline-small:hover { background:var(--primary); color:var(--white); }
+    .table-fav { position:static; width:28px; height:28px; }
+
     .pagination { display:flex; gap:6px; justify-content:center; flex-wrap:wrap; margin-top:26px; }
     .page-link { padding:8px 12px; border-radius:8px; text-decoration:none;
                  background:var(--white); color:var(--dark); font-size:12px;
                  border:1px solid var(--border); font-weight:600; }
-    .page-link.active { background:var(--primary); border-color:var(--primary);
-                        color:var(--white); }
+    .page-link.active { background:var(--primary); border-color:var(--primary); color:var(--white); }
     .page-link.disabled { opacity:.35; pointer-events:none; }
     .page-ellipsis { color:var(--muted); padding:8px 4px; font-size:12px; }
+
+    /* MOVIE DETAIL */
     .back-link { display:inline-flex; align-items:center; gap:8px; color:var(--primary);
                  text-decoration:none; font-size:13px; font-weight:600; margin:6px 0 16px; }
-    .detail-header { display:grid; grid-template-columns:280px 1fr; gap:32px;
+    .detail-header { display:grid; grid-template-columns:300px 1fr; gap:32px;
                      padding:28px; border-radius:20px; border:1px solid var(--border);
                      background:var(--white); }
-    .detail-poster { position:relative; aspect-ratio:2/3; border-radius:14px;
-                     overflow:hidden; background:var(--dark);
-                     border:2px solid var(--light); }
-    .detail-poster .poster-css { padding:18px; }
-    .detail-poster .poster-css strong { font-size:18px; }
-    .detail-poster img { position:absolute; inset:0; width:100%; height:100%;
-                         object-fit:cover; z-index:2; }
+
+    /* DETAIL IDENTITY CARD */
+    .detail-identity { position:relative; border-radius:16px; overflow:hidden;
+                       background:
+                         radial-gradient(circle at 25% 15%, rgba(255,255,255,.22), transparent 50%),
+                         linear-gradient(160deg, var(--p-bg1,#7C3AED), var(--p-bg2,#312E81));
+                       color:#fff; padding:22px; border:2px solid var(--light);
+                       box-shadow:0 18px 42px rgba(49,46,129,.22); }
+    .di-top { display:flex; justify-content:space-between; align-items:center;
+              margin-bottom:8px; }
+    .di-id { font-family:'JetBrains Mono',monospace; font-size:11px; font-weight:700;
+             color:#DDD6FE; background:rgba(0,0,0,.38); padding:4px 9px; border-radius:5px; }
+    .di-genre { font-size:9px; font-weight:700; text-transform:uppercase;
+                letter-spacing:.5px; color:#312E81; background:#C4B5FD;
+                padding:4px 9px; border-radius:999px; }
+    .di-initials { font-family:Poppins,Inter,sans-serif; font-size:88px; font-weight:800;
+                   letter-spacing:-4px; line-height:1; opacity:.3; text-align:center;
+                   margin:8px 0 12px; }
+    .di-title { font-family:Poppins,Inter,sans-serif; font-size:16px; font-weight:800;
+                line-height:1.2; text-align:center; margin-bottom:16px;
+                text-shadow:0 2px 8px rgba(0,0,0,.4); }
+    .di-stats { border-top:1px solid rgba(255,255,255,.2); padding-top:12px; }
+    .di-stat { display:flex; justify-content:space-between; gap:10px; padding:7px 0;
+               font-size:11.5px; border-bottom:1px dashed rgba(255,255,255,.14); }
+    .di-stat:last-child { border-bottom:0; }
+    .di-stat-label { color:#C4B5FD; font-weight:600; text-transform:uppercase;
+                     letter-spacing:.4px; font-size:9px; flex-shrink:0; }
+    .di-stat-value { color:#fff; font-weight:700; text-align:right; }
+    .di-kw { font-family:'JetBrains Mono',monospace; font-size:9px;
+             background:rgba(0,0,0,.32); padding:2px 6px; border-radius:4px;
+             color:#E9D5FF; display:inline-block; margin:1px 2px; }
+
     .detail-info h1 { font-family:Poppins,Inter,sans-serif; font-size:clamp(26px,3.8vw,40px);
                       line-height:1.1; margin:0 0 12px; color:var(--dark); }
     .detail-meta-row { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center;
                        color:var(--muted); font-size:13px; margin-bottom:14px; }
     .detail-rating { color:var(--primary); font-weight:800; }
     .detail-synopsis { color:#3f3b6b; font-size:14px; line-height:1.7; max-width:800px; }
+    .detail-tags { margin:14px 0; }
     .detail-actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:20px; }
     .detail-fav-btn { position:static; width:auto; height:auto; border-radius:8px;
                       padding:10px 16px; font-size:12px; display:inline-flex; gap:8px;
                       background:var(--primary); border-color:var(--primary); }
+    .detail-fav-btn:not(.active) { background:var(--bg); color:var(--dark); border-color:var(--light); }
+    .sim-meta { color:var(--primary); font-size:10.5px; margin-top:5px; line-height:1.4; font-weight:600; }
+
+    /* AUTH / ACCOUNT */
     .auth-wrap { max-width:460px; margin:34px auto; }
     .auth-card { background:var(--white); border:1px solid var(--border);
                  border-radius:20px; padding:34px; box-shadow:0 22px 60px rgba(49,46,129,.12); }
@@ -1859,7 +1813,7 @@ def create_app():
                         font-size:14px; outline:none; font-family:inherit; }
     .form-group input:focus { border-color:var(--primary); background:var(--white); }
     .btn-primary.wide, .btn-outline.wide { width:100%; justify-content:center; margin-top:6px; }
-    .btn-outline.wide { border-color:var(--primary); color:var(--primary); }
+    .btn-outline.wide { border-color:var(--primary); color:var(--primary); cursor:pointer; font-family:inherit; }
     .form-error { background:#FEF2F2; border:1px solid #FCA5A5; color:#B91C1C;
                   padding:10px 12px; border-radius:10px; font-size:12px; margin-bottom:14px; }
     .form-success { background:#ECFDF5; border:1px solid #6EE7B7; color:#047857;
@@ -1931,7 +1885,7 @@ def create_app():
     {% block content %}{% endblock %}
   </main>
   <footer class="site-footer">
-    <strong>KRYZON · MovieMatch</strong> — Purple Cinema Theme · 12 thể loại · MovieLens Latest Small
+    <strong>KRYZON · MovieMatch</strong> — Purple Cinema Theme · 12 thể loại · Identity Card (không dùng ảnh)
   </footer>
   <script>
     (function () {
@@ -1975,21 +1929,24 @@ def create_app():
 
     MACROS_HTML = r"""{% macro movie_card(movie, fav_ids, show_remove=false) %}
 <article class="movie-card">
-  <div class="poster-wrap">
-    <div class="poster-css" style="--p-bg1: {{ movie.poster_bg1 }}; --p-bg2: {{ movie.poster_bg2 }};">
-      <div class="poster-top">
-        <span class="poster-genre-tag">{{ movie.primary_genre_vn }}</span>
+  <div class="identity-wrap">
+    <div class="identity-visual" style="--p-bg1: {{ movie.poster_bg1 }}; --p-bg2: {{ movie.poster_bg2 }};">
+      <div class="id-top">
+        <span class="id-code">#{{ movie.movie_id }}</span>
+        <span class="id-genre">{{ movie.primary_genre_vn }}</span>
       </div>
-      <div class="poster-initials">{{ movie.poster_initials }}</div>
-      <div class="poster-bottom">
-        <strong>{{ movie.clean_title }}</strong>
-        <span>{{ movie.year if movie.year else 'N/A' }} · {{ movie.genres_vn[:2]|join(' / ') }}</span>
+      <div class="id-initials">{{ movie.poster_initials }}</div>
+      <div class="id-title">{{ movie.clean_title }}</div>
+      <div class="id-meta">
+        <span class="id-rating">⭐ {{ "%.1f"|format(movie.rating10 or 0) }}</span>
+        <span class="id-behavior">{{ movie.identity_behavior_short }}</span>
+      </div>
+      <div class="id-keywords">
+        {% for kw in movie.identity_keywords[:3] %}
+        <span class="id-kw">#{{ kw|lower }}</span>
+        {% endfor %}
       </div>
     </div>
-    {% if movie.poster_url %}
-    <img class="poster-img" src="{{ movie.poster_url }}" alt="{{ movie.title }}" loading="lazy" onerror="this.remove()">
-    {% endif %}
-    <span class="rating-badge">⭐ {{ "%.1f"|format(movie.rating10 or 0) }}</span>
     <button type="button" class="fav-btn {% if movie.movie_id in fav_ids %}active{% endif %}" data-fav-btn="{{ movie.movie_id }}">♥</button>
     <a class="poster-overlay" href="/movie/{{ movie.movie_id }}">Xem chi tiết</a>
   </div>
@@ -2015,7 +1972,7 @@ def create_app():
 <section class="hero-frame">
   <div class="hero-slides">
     {% for slide in slides %}
-    <div class="hero-slide {% if loop.first %}active{% endif %}" style="{% if slide.backdrop_url %}--hero-bg: url('{{ slide.backdrop_url }}');{% endif %}">
+    <div class="hero-slide {% if loop.first %}active{% endif %}">
       <div class="hero-content">
         <span class="hero-badge">PHIM NỔI BẬT #{{ loop.index }}</span>
         <h1 class="hero-title">{{ slide.title_main }} <span>{{ slide.title_accent }}</span></h1>
@@ -2031,10 +1988,37 @@ def create_app():
         </div>
       </div>
       <div class="hero-art">
-        <div class="hero-portal"></div>
-        <div class="hero-poster-card">
-          <div class="hero-poster-css">{{ slide.movie.clean_title }}</div>
-          {% if slide.poster_url %}<img src="{{ slide.poster_url }}" alt="" onerror="this.remove()">{% endif %}
+        <div class="hero-identity">
+          <div class="hi-top">
+            <span class="hi-id">{{ slide.movie.identity_id }}</span>
+            <span class="hi-genre-pill">{{ slide.movie.primary_genre_vn }}</span>
+          </div>
+          <div class="hi-initials">{{ slide.movie.poster_initials }}</div>
+          <div class="hi-title">{{ slide.movie.clean_title }}</div>
+          <div class="hi-row">
+            <span class="hi-label">Mã định danh</span>
+            <span class="hi-value">#{{ slide.movie.identity_id_padded }}</span>
+          </div>
+          <div class="hi-row">
+            <span class="hi-label">Thể loại</span>
+            <span class="hi-value">{{ slide.movie.genres_vn[:3]|join(', ') }}</span>
+          </div>
+          <div class="hi-row">
+            <span class="hi-label">Đánh giá</span>
+            <span class="hi-value">⭐ {{ slide.rating10 }}/10</span>
+          </div>
+          <div class="hi-row">
+            <span class="hi-label">Hành vi</span>
+            <span class="hi-value">{{ "{:,}".format(slide.movie.rating_count) }} lượt</span>
+          </div>
+          <div class="hi-row">
+            <span class="hi-label">Từ khóa</span>
+            <span class="hi-value hi-kws">
+              {% for kw in slide.movie.identity_keywords[:3] %}
+              <span class="hi-kw">#{{ kw }}</span>
+              {% endfor %}
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -2125,15 +2109,14 @@ def create_app():
       <tr>
         <td>
           <div class="table-title-cell">
-            <div class="mini-poster">
-              <div class="poster-css" style="--p-bg1:{{ m.poster_bg1 }};--p-bg2:{{ m.poster_bg2 }};">
-                <div class="poster-bottom"><strong>{{ m.poster_initials }}</strong></div>
-              </div>
-              {% if m.poster_url %}<img src="{{ m.poster_url }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}
+            <div class="mini-identity" style="--p-bg1:{{ m.poster_bg1 }}; --p-bg2:{{ m.poster_bg2 }};">
+              <span class="mi-code">#{{ m.movie_id }}</span>
+              <span class="mi-initials">{{ m.poster_initials }}</span>
+              <span class="mi-genre">{{ m.primary_genre_vn }}</span>
             </div>
             <div>
               <a href="/movie/{{ m.movie_id }}">{{ m.clean_title }}</a>
-              <div class="table-sub">ID {{ m.movie_id }} · {{ m.year or 'N/A' }}</div>
+              <div class="table-sub">ID #{{ m.identity_id_padded }} · {{ m.year or 'N/A' }}</div>
             </div>
           </div>
         </td>
@@ -2145,7 +2128,7 @@ def create_app():
           <strong style="color:var(--primary)">{{ "%.2f"|format(m.average_rating or 0) }}/5</strong>
           <div class="table-sub">⭐ {{ "%.1f"|format(m.rating10 or 0) }}/10</div>
         </td>
-        <td>{{ m.rating_count or 0 }}</td>
+        <td>{{ "{:,}".format(m.rating_count or 0) }}</td>
         <td>{{ m.duration_label }}</td>
         <td>
           {% for t in m.tags[:6] %}<span class="tag-chip">{{ t }}</span>{% endfor %}
@@ -2241,23 +2224,46 @@ def create_app():
 {% block content %}
 <a class="back-link" href="/movies">← Danh sách phim</a>
 <section class="detail-header">
-  <div class="detail-poster">
-    <div class="poster-css" style="--p-bg1:{{ movie.poster_bg1 }};--p-bg2:{{ movie.poster_bg2 }};">
-      <div class="poster-top"><span class="poster-genre-tag">{{ movie.primary_genre_vn }}</span></div>
-      <div class="poster-initials">{{ movie.poster_initials }}</div>
-      <div class="poster-bottom">
-        <strong>{{ movie.clean_title }}</strong>
-        <span>{{ movie.year or 'N/A' }}</span>
+  <div class="detail-identity" style="--p-bg1:{{ movie.poster_bg1 }}; --p-bg2:{{ movie.poster_bg2 }};">
+    <div class="di-top">
+      <span class="di-id">{{ movie.identity_id }}</span>
+      <span class="di-genre">{{ movie.primary_genre_vn }}</span>
+    </div>
+    <div class="di-initials">{{ movie.poster_initials }}</div>
+    <div class="di-title">{{ movie.clean_title }}</div>
+    <div class="di-stats">
+      <div class="di-stat">
+        <span class="di-stat-label">Mã định danh</span>
+        <span class="di-stat-value">#{{ movie.identity_id_padded }}</span>
+      </div>
+      <div class="di-stat">
+        <span class="di-stat-label">Thể loại</span>
+        <span class="di-stat-value">{{ movie.genres_vn[:3]|join(', ') }}</span>
+      </div>
+      <div class="di-stat">
+        <span class="di-stat-label">Đánh giá</span>
+        <span class="di-stat-value">⭐ {{ "%.1f"|format(movie.rating10 or 0) }}/10</span>
+      </div>
+      <div class="di-stat">
+        <span class="di-stat-label">Hành vi</span>
+        <span class="di-stat-value">{{ "{:,}".format(movie.rating_count or 0) }} lượt</span>
+      </div>
+      <div class="di-stat">
+        <span class="di-stat-label">Từ khóa</span>
+        <span class="di-stat-value">
+          {% for kw in movie.identity_keywords[:4] %}
+          <span class="di-kw">#{{ kw }}</span>
+          {% endfor %}
+        </span>
       </div>
     </div>
-    {% if movie.poster_url %}<img src="{{ movie.poster_url }}" alt="" onerror="this.remove()">{% endif %}
   </div>
   <div class="detail-info">
     <h1>{{ movie.clean_title }}</h1>
     <div class="detail-meta-row">
       <span class="detail-rating">⭐ {{ "%.1f"|format(movie.rating10 or 0) }}/10</span>
       <span>{{ "%.2f"|format(movie.average_rating or 0) }}/5</span>
-      <span>{{ movie.rating_count }} lượt đánh giá</span>
+      <span>{{ "{:,}".format(movie.rating_count or 0) }} lượt đánh giá</span>
       <span>{{ movie.year or 'N/A' }}</span>
       <span>{{ movie.duration_label }}</span>
     </div>
@@ -2283,9 +2289,7 @@ def create_app():
     <h2 class="section-title">Phim <span>tương tự</span></h2>
   </div>
   <div class="movie-grid">
-    {% for s in similar %}
-      {{ movie_card(s, fav_ids) }}
-    {% endfor %}
+    {% for s in similar %}{{ movie_card(s, fav_ids) }}{% endfor %}
   </div>
 </section>
 {% endif %}
@@ -2345,24 +2349,16 @@ def create_app():
     {% if registered %}
     <div class="form-success">Đăng ký thành công! Vui lòng đăng nhập để vào website.</div>
     {% endif %}
-    {% if error %}
-    <div class="form-error">{{ error }}</div>
-    {% endif %}
+    {% if error %}<div class="form-error">{{ error }}</div>{% endif %}
     <form method="post" action="/login">
       <input type="hidden" name="next" value="{{ next_url }}">
-      <div class="form-group">
-        <label>Tên đăng nhập</label>
-        <input name="username" value="{{ username }}" required autofocus>
-      </div>
-      <div class="form-group">
-        <label>Mật khẩu</label>
-        <input name="password" type="password" required>
-      </div>
+      <div class="form-group"><label>Tên đăng nhập</label>
+        <input name="username" value="{{ username }}" required autofocus></div>
+      <div class="form-group"><label>Mật khẩu</label>
+        <input name="password" type="password" required></div>
       <button class="btn-primary wide" type="submit">ĐĂNG NHẬP</button>
     </form>
-    <div class="auth-alt">
-      Chưa có tài khoản? <a href="/register">Đăng ký ngay</a>
-    </div>
+    <div class="auth-alt">Chưa có tài khoản? <a href="/register">Đăng ký ngay</a></div>
   </div>
 </div>
 {% endblock %}
@@ -2375,27 +2371,17 @@ def create_app():
   <div class="auth-card">
     <h1>Đăng ký tài khoản</h1>
     <div class="sub">Tạo tài khoản mới để bắt đầu sử dụng KRYZON MovieMatch.</div>
-    {% if error %}
-    <div class="form-error">{{ error }}</div>
-    {% endif %}
+    {% if error %}<div class="form-error">{{ error }}</div>{% endif %}
     <form method="post" action="/register">
-      <div class="form-group">
-        <label>Tên đăng nhập</label>
-        <input name="username" value="{{ username }}" required autofocus minlength="3">
-      </div>
-      <div class="form-group">
-        <label>Mật khẩu</label>
-        <input name="password" type="password" required minlength="6">
-      </div>
-      <div class="form-group">
-        <label>Xác nhận mật khẩu</label>
-        <input name="password_confirm" type="password" required minlength="6">
-      </div>
+      <div class="form-group"><label>Tên đăng nhập</label>
+        <input name="username" value="{{ username }}" required autofocus minlength="3"></div>
+      <div class="form-group"><label>Mật khẩu</label>
+        <input name="password" type="password" required minlength="6"></div>
+      <div class="form-group"><label>Xác nhận mật khẩu</label>
+        <input name="password_confirm" type="password" required minlength="6"></div>
       <button class="btn-primary wide" type="submit">ĐĂNG KÝ</button>
     </form>
-    <div class="auth-alt">
-      Đã có tài khoản? <a href="/login">Đăng nhập</a>
-    </div>
+    <div class="auth-alt">Đã có tài khoản? <a href="/login">Đăng nhập</a></div>
   </div>
 </div>
 {% endblock %}
@@ -2404,11 +2390,7 @@ def create_app():
     ACCOUNT_HTML = r"""{% extends "base.html" %}
 {% block title %}Tài khoản — KRYZON{% endblock %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <h1 class="page-title">Tài <span>khoản</span></h1>
-  </div>
-</div>
+<div class="page-head"><div><h1 class="page-title">Tài <span>khoản</span></h1></div></div>
 <div class="account-grid">
   <div class="panel">
     <h3>Thông tin</h3>
@@ -2424,8 +2406,10 @@ def create_app():
     {% if pw_error %}<div class="form-error">{{ pw_error }}</div>{% endif %}
     {% if pw_success %}<div class="form-success">{{ pw_success }}</div>{% endif %}
     <form method="post" action="/account/change-password">
-      <div class="form-group"><label>Mật khẩu hiện tại</label><input name="current_pw" type="password" required></div>
-      <div class="form-group"><label>Mật khẩu mới</label><input name="new_pw" type="password" required minlength="6"></div>
+      <div class="form-group"><label>Mật khẩu hiện tại</label>
+        <input name="current_pw" type="password" required></div>
+      <div class="form-group"><label>Mật khẩu mới</label>
+        <input name="new_pw" type="password" required minlength="6"></div>
       <button class="btn-primary wide" type="submit">Đổi mật khẩu</button>
     </form>
   </div>
@@ -2434,24 +2418,17 @@ def create_app():
 """
 
     templates = {
-        "base.html": BASE_HTML,
-        "macros.html": MACROS_HTML,
-        "home.html": HOME_HTML,
-        "movies.html": MOVIES_HTML,
-        "genres.html": GENRES_HTML,
-        "genre_detail.html": GENRE_DETAIL_HTML,
-        "movie_detail.html": MOVIE_DETAIL_HTML,
-        "search.html": SEARCH_HTML,
-        "favorites.html": FAVORITES_HTML,
-        "login.html": LOGIN_HTML,
-        "register.html": REGISTER_HTML,
-        "account.html": ACCOUNT_HTML,
+        "base.html": BASE_HTML, "macros.html": MACROS_HTML,
+        "home.html": HOME_HTML, "movies.html": MOVIES_HTML,
+        "genres.html": GENRES_HTML, "genre_detail.html": GENRE_DETAIL_HTML,
+        "movie_detail.html": MOVIE_DETAIL_HTML, "search.html": SEARCH_HTML,
+        "favorites.html": FAVORITES_HTML, "login.html": LOGIN_HTML,
+        "register.html": REGISTER_HTML, "account.html": ACCOUNT_HTML,
     }
     env = Environment(loader=DictLoader(templates), autoescape=True)
 
     app = FastAPI(title="KRYZON MovieMatch")
 
-    # ---- Auth gate middleware ----
     class AuthGateMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
             path = request.url.path
@@ -2483,8 +2460,7 @@ def create_app():
             context.setdefault("fav_count", len(fav_ids))
             context.setdefault("genres", genres)
             context.setdefault("nav_genres", [
-                {"url": g["slug"], "vn": g["vn"], "count": g["count"]} for g in genres
-            ])
+                {"url": g["slug"], "vn": g["vn"], "count": g["count"]} for g in genres])
             context.setdefault("header_q", "")
             context.setdefault("request", request)
             tpl = env.get_template(template_name)
@@ -2492,26 +2468,22 @@ def create_app():
         finally:
             db.close()
 
-    # ---- Health (public) ----
     @app.get("/health")
     def health():
         return {"status": "ok", "db_ready": RUNTIME["db_ready"]}
 
-    # ---- Register ----
     @app.get("/register")
     def register_get(request: Request, next: str = Query("")):
         db = SessionLocal()
         try:
-            cu = get_current_user(request, db)
-            if cu:
+            if get_current_user(request, db):
                 return RedirectResponse("/", status_code=303)
         finally:
             db.close()
         return render(request, "register.html", username="", error=None)
 
     @app.post("/register")
-    def register_post(request: Request,
-                      username: str = Form(...),
+    def register_post(request: Request, username: str = Form(...),
                       password: str = Form(...),
                       password_confirm: str = Form(...)):
         db = SessionLocal()
@@ -2535,14 +2507,11 @@ def create_app():
                         httponly=False, samesite="lax")
         return resp
 
-    # ---- Login ----
     @app.get("/login")
-    def login_get(request: Request, registered: int = Query(0),
-                  next: str = Query("")):
+    def login_get(request: Request, registered: int = Query(0), next: str = Query("")):
         db = SessionLocal()
         try:
-            cu = get_current_user(request, db)
-            if cu:
+            if get_current_user(request, db):
                 return RedirectResponse("/", status_code=303)
         finally:
             db.close()
@@ -2550,10 +2519,8 @@ def create_app():
                       registered=bool(registered), next_url=safe_next(next))
 
     @app.post("/login")
-    def login_post(request: Request,
-                   username: str = Form(...),
-                   password: str = Form(...),
-                   next: str = Form("/")):
+    def login_post(request: Request, username: str = Form(...),
+                   password: str = Form(...), next: str = Form("/")):
         db = SessionLocal()
         try:
             user = authenticate_user(db, username, password)
@@ -2571,14 +2538,12 @@ def create_app():
                         httponly=False, samesite="lax")
         return resp
 
-    # ---- Logout ----
     @app.post("/logout")
     def logout_post():
         resp = RedirectResponse("/login", status_code=303)
         resp.delete_cookie("mm_session")
         return resp
 
-    # ---- Home ----
     @app.get("/")
     def home(request: Request):
         db = SessionLocal()
@@ -2589,22 +2554,17 @@ def create_app():
             hot, _ = list_movies_service(db, sort="count_desc", page=1, page_size=12)
             new, _ = list_movies_service(db, sort="year_desc", page=1, page_size=12)
             slides = []
-            hero_ids = [122912, 2571, 58559, 79132, 109487]
-            for hid in hero_ids:
+            for hid in [122912, 2571, 58559, 79132, 109487]:
                 m = get_movie_service(db, hid)
                 if not m:
                     continue
                 t_main, t_acc = split_hero_title(m["title"])
                 slides.append({
-                    "movie": m,
-                    "title_main": t_main,
-                    "title_accent": t_acc,
+                    "movie": m, "title_main": t_main, "title_accent": t_acc,
                     "description": m["synopsis"],
                     "rating10": "%.1f" % (m["rating10"] or 0),
                     "duration": m["duration_label"],
                     "year": m["year"] or "N/A",
-                    "poster_url": m["poster_url"],
-                    "backdrop_url": m["backdrop_url"],
                 })
             tpl = env.get_template("home.html")
             return HTMLResponse(tpl.render(
@@ -2616,7 +2576,6 @@ def create_app():
         finally:
             db.close()
 
-    # ---- Movies list ----
     @app.get("/movies")
     def movies_page(request: Request, q: str = Query(""), genre: str = Query(""),
                     sort: str = Query("count_desc"), page: int = Query(1)):
@@ -2627,8 +2586,7 @@ def create_app():
             genres = get_categories_cached(db)
             page_size = 24
             movies, total = list_movies_service(db, q=q, category_slug=genre,
-                                                sort=sort, page=page,
-                                                page_size=page_size)
+                                                sort=sort, page=page, page_size=page_size)
             total_pages = max(1, (total + page_size - 1) // page_size)
             tpl = env.get_template("movies.html")
             return HTMLResponse(tpl.render(
@@ -2643,7 +2601,6 @@ def create_app():
         finally:
             db.close()
 
-    # ---- Genres ----
     @app.get("/genres")
     def genres_page(request: Request):
         db = SessionLocal()
@@ -2672,11 +2629,9 @@ def create_app():
             fav_ids = set(get_favorite_ids_ordered(db, cu)) if cu else set()
             genres = get_categories_cached(db)
             page_size = 24
-            movies, total = list_movies_service(db, category_slug=slug,
-                                                sort="count_desc", page=page,
-                                                page_size=page_size)
+            movies, total = list_movies_service(db, category_slug=slug, sort="count_desc",
+                                                page=page, page_size=page_size)
             total_pages = max(1, (total + page_size - 1) // page_size)
-            # category info (with count from cache)
             cat_info = next((g for g in genres if g["slug"] == slug), cat)
             tpl = env.get_template("genre_detail.html")
             return HTMLResponse(tpl.render(
@@ -2690,7 +2645,6 @@ def create_app():
         finally:
             db.close()
 
-    # ---- Movie detail ----
     @app.get("/movie/{movie_id}")
     def movie_detail_page(movie_id: int, request: Request):
         db = SessionLocal()
@@ -2712,7 +2666,6 @@ def create_app():
         finally:
             db.close()
 
-    # ---- Search ----
     @app.get("/search")
     def search_page(request: Request, q: str = Query("")):
         db = SessionLocal()
@@ -2732,7 +2685,6 @@ def create_app():
         finally:
             db.close()
 
-    # ---- Favorites ----
     @app.get("/favorites")
     def favorites_page(request: Request):
         db = SessionLocal()
@@ -2778,7 +2730,6 @@ def create_app():
         finally:
             db.close()
 
-    # ---- Account ----
     @app.get("/account")
     def account_page(request: Request):
         db = SessionLocal()
@@ -2799,8 +2750,7 @@ def create_app():
             db.close()
 
     @app.post("/account/change-password")
-    def account_change_pw(request: Request,
-                           current_pw: str = Form(...),
+    def account_change_pw(request: Request, current_pw: str = Form(...),
                            new_pw: str = Form(...)):
         db = SessionLocal()
         try:
@@ -2817,8 +2767,7 @@ def create_app():
                 request=request, current_user=cu, fav_ids=set(),
                 fav_count=len(get_favorite_ids_ordered(db, cu)), genres=genres,
                 nav_genres=[{"url": g["slug"], "vn": g["vn"], "count": g["count"]} for g in genres],
-                header_q="",
-                pw_error=err,
+                header_q="", pw_error=err,
                 pw_success=None if err else "Đổi mật khẩu thành công.",
             ))
         finally:
@@ -2827,22 +2776,9 @@ def create_app():
     return app
 
 
-# ---------------------------------------------------------------------------
-# Module-level ASGI app (for uvicorn / Render)
-# Skip tạo app khi chạy CLI build/load để tránh khởi tạo DB + CSV load thừa
-# ---------------------------------------------------------------------------
-_SKIP_APP_CREATION = len(sys.argv) >= 2 and sys.argv[1] in ("build", "load")
-
-if _SKIP_APP_CREATION:
-    app = None
-else:
-    app = create_app()
-
-
-# ---------------------------------------------------------------------------
-# Module-level ASGI app (for uvicorn / Render)
-# Skip tạo app khi chạy CLI build/load để tránh khởi tạo DB + CSV load thừa
-# ---------------------------------------------------------------------------
+# ============================================================================
+# MODULE-LEVEL ASGI APP (for uvicorn / Render)
+# ============================================================================
 _SKIP_APP_CREATION = len(sys.argv) >= 2 and sys.argv[1] in ("build", "load")
 
 if _SKIP_APP_CREATION:
