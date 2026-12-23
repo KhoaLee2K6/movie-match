@@ -1,8 +1,9 @@
 """
-KRYZON — MovieMatch (single-file complete application) — v3
+KRYZON — MovieMatch (single-file complete application) — v4
 - 12 thể loại (multi-assignment cho 11 nhóm + Documentary & Other là leftover)
 - Bắt buộc Đăng ký → Đăng nhập → mới vào web
 - KHÔNG dùng ảnh poster — thay bằng Identity Card (6 yếu tố nhận diện)
+- Nút chuyển giao diện Sáng/Tối (lưu localStorage)
 """
 
 import base64
@@ -70,8 +71,6 @@ RENDER_DATABASE_URL_FALLBACK = (
     "rleNhRmd7K5hUf7P5EVOsAvQleR46dNA@"
     "dpg-dckvf4bl550s73fpvsgg-a/moviematch_htgl"
 )
-
-# ❌ ĐÃ XOÁ: POSTER_PATHS, BACKDROP_PATHS, TMDB_W500, TMDB_ORIG
 
 RUNTIME_BY_ID = {
     122912: 149, 2571: 136, 58559: 152, 79132: 148, 109487: 169,
@@ -234,7 +233,6 @@ POSTER_PALETTES = [
 
 
 def decorate_movie(d: dict) -> dict:
-    """Trang trí dict phim + thêm trường identity card (KHÔNG dùng ảnh poster)."""
     title = d.get("title") or ""
     d["title"] = title
     d["clean_title"] = clean_title(title) or title or "Untitled"
@@ -275,15 +273,6 @@ def decorate_movie(d: dict) -> dict:
     d["poster_initials"] = "".join(w[0].upper() for w in words[:2]) or "K"
     d["primary_genre_vn"] = d["genres_vn"][0] if d["genres_vn"] else "Phim"
 
-    # ================================================================
-    # IDENTITY CARD FIELDS (thay thế ảnh poster)
-    # 1. Mã định danh phim       -> identity_id / identity_id_padded
-    # 2. Thể loại phim           -> primary_genre_vn, genres_vn[:3]
-    # 3. Tên phim                -> clean_title
-    # 4. Điểm đánh giá           -> rating10, average_rating
-    # 5. Hành vi người dùng      -> identity_behavior (số lượt đánh giá)
-    # 6. Từ khóa mô tả           -> identity_keywords (tags/title words/genres)
-    # ================================================================
     d["identity_id"] = f"#{mid}"
     d["identity_id_padded"] = f"{mid:06d}"
 
@@ -1445,23 +1434,45 @@ def create_app():
     # =====================================================================
     # TEMPLATES
     # =====================================================================
+
     BASE_HTML = r"""<!doctype html>
-<html lang="vi">
+<html lang="vi" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}KRYZON — Purple Cinema{% endblock %}</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('kryzon-theme');
+        if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (e) {}
+    })();
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700;800&family=JetBrains+Mono:wght@600;700&display=swap" rel="stylesheet">
   <style>
-    :root { --white:#fff; --bg:#F5F3FF; --primary:#7C3AED; --light:#A78BFA;
-            --dark:#312E81; --muted:#5B568A; --border:rgba(49,46,129,0.13); }
+    :root {
+      --white:#fff; --bg:#F5F3FF; --primary:#7C3AED; --light:#A78BFA;
+      --dark:#312E81; --muted:#5B568A; --border:rgba(49,46,129,0.13);
+    }
+    [data-theme="dark"] {
+      --bg: #0f0d26;
+      --white: #1a1836;
+      --primary: #9F7AEA;
+      --light: #B794F4;
+      --dark: #E9D5FF;
+      --muted: #A9A5D0;
+      --border: rgba(167, 139, 250, 0.2);
+    }
     * { box-sizing: border-box; }
     body { margin:0; font-family: Inter,system-ui,sans-serif; color:var(--dark);
-           background:var(--bg); min-height:100vh; display:flex; flex-direction:column; }
+           background:var(--bg); min-height:100vh; display:flex; flex-direction:column;
+           transition: background-color .25s, color .25s; }
     a { color: inherit; }
     .site-header { position:sticky; top:0; z-index:60; background:var(--white);
-                   border-bottom:1px solid var(--border); box-shadow:0 4px 20px rgba(49,46,129,.06); }
+                   border-bottom:1px solid var(--border); box-shadow:0 4px 20px rgba(49,46,129,.06);
+                   transition: background-color .25s, border-color .25s; }
     .header-inner { max-width:1320px; margin:0 auto; padding:16px 28px; display:flex;
                     align-items:center; justify-content:space-between; gap:22px; }
     .brand { font-family:Poppins,Inter,sans-serif; font-size:26px; font-weight:800;
@@ -1483,7 +1494,7 @@ def create_app():
                        text-decoration:none; font-size:12.5px; font-weight:500; }
     .dropdown-menu a:hover { background:var(--bg); color:var(--primary); }
     .dropdown-menu small { color:var(--primary); font-weight:700; }
-    .header-actions { display:flex; align-items:center; gap:12px; }
+    .header-actions { display:flex; align-items:center; gap:10px; }
     .header-search { display:flex; }
     .header-search input { width:160px; padding:9px 11px; font-size:12px; color:var(--dark);
                            background:var(--bg); border:1px solid var(--border); border-right:0;
@@ -1494,9 +1505,9 @@ def create_app():
     .header-search button:hover { background:var(--primary); color:var(--white); }
     .btn-getstarted { display:inline-flex; align-items:center; justify-content:center;
                       padding:10px 20px; border-radius:8px; background:var(--primary);
-                      color:var(--white); text-decoration:none; font-size:11.5px; font-weight:800;
+                      color:#fff; text-decoration:none; font-size:11.5px; font-weight:800;
                       letter-spacing:.6px; white-space:nowrap; }
-    .btn-getstarted:hover { background:var(--dark); }
+    .btn-getstarted:hover { background:#5B21B6; }
     .user-chip { display:inline-flex; align-items:center; gap:8px; padding:8px 13px;
                  border-radius:999px; background:var(--bg); color:var(--dark);
                  text-decoration:none; font-size:12.5px; font-weight:600;
@@ -1504,11 +1515,26 @@ def create_app():
     .user-chip:hover { border-color:var(--primary); color:var(--primary); }
     .fav-badge { display:inline-grid; place-items:center; min-width:20px; height:20px;
                  padding:0 5px; border-radius:999px; background:var(--primary);
-                 color:var(--white); font-size:11px; font-weight:800; }
+                 color:#fff; font-size:11px; font-weight:800; }
     .logout-btn { background:none; border:1px solid var(--light); color:var(--dark);
                   border-radius:8px; padding:8px 12px; font-size:11.5px; font-weight:600;
                   cursor:pointer; font-family:inherit; }
-    .logout-btn:hover { background:var(--primary); color:var(--white); border-color:var(--primary); }
+    .logout-btn:hover { background:var(--primary); color:#fff; border-color:var(--primary); }
+
+    /* === THEME TOGGLE === */
+    .theme-toggle {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 38px; height: 38px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--bg);
+      color: var(--dark); cursor: pointer; font-size: 18px; line-height: 1;
+      transition: all .18s; padding: 0;
+    }
+    .theme-toggle:hover {
+      border-color: var(--primary); background: var(--white);
+      transform: scale(1.05) rotate(10deg);
+    }
+    .theme-toggle:active { transform: scale(0.95); }
+
     .page-wrap { width:min(1320px, calc(100% - 40px)); margin:0 auto; padding:26px 0 44px; flex:1; }
     .page-head { display:flex; align-items:flex-end; justify-content:space-between;
                  gap:18px; margin:8px 0 20px; }
@@ -1517,7 +1543,6 @@ def create_app():
     .page-title span { color:var(--primary); }
     .page-sub { color:var(--muted); font-size:13px; margin-top:6px; }
 
-    /* ============ HERO ============ */
     .hero-frame { position:relative; border-radius:20px; overflow:hidden;
                   box-shadow:0 24px 60px rgba(49,46,129,.24);
                   border:1px solid rgba(167,139,250,.35); }
@@ -1525,37 +1550,37 @@ def create_app():
     .hero-slide { position:absolute; inset:0; opacity:0; visibility:hidden;
                   transition:opacity .65s ease; display:grid;
                   grid-template-columns:1.15fr .85fr; align-items:center; padding:48px 58px;
-                  background-color:var(--dark);
+                  background-color:#312E81;
                   background-image:
                     radial-gradient(circle at 15% 20%, rgba(167,139,250,.35), transparent 45%),
                     radial-gradient(circle at 85% 80%, rgba(124,58,237,.5), transparent 45%),
-                    linear-gradient(135deg, #1a1846 0%, var(--dark) 45%, var(--primary) 100%); }
+                    linear-gradient(135deg, #1a1846 0%, #312E81 45%, #7C3AED 100%); }
     .hero-slide.active { opacity:1; visibility:visible; z-index:2; }
     .hero-content { position:relative; z-index:3; max-width:580px; }
     .hero-badge { display:inline-block; padding:5px 12px; border-radius:999px;
                   background:rgba(167,139,250,.25); color:#E9E3FF; font-size:11px; font-weight:700;
                   letter-spacing:.8px; margin-bottom:14px; border:1px solid rgba(167,139,250,.45); }
     .hero-title { font-family:Poppins,Inter,sans-serif; font-size:clamp(36px,4.8vw,60px);
-                  line-height:1.04; font-weight:800; letter-spacing:-1.2px; margin:0 0 18px; color:var(--white); }
+                  line-height:1.04; font-weight:800; letter-spacing:-1.2px; margin:0 0 18px; color:#fff; }
     .hero-title span { color:#C4B5FD; }
     .hero-desc { color:#E3DEFF; font-size:14px; line-height:1.68; margin:0 0 22px; max-width:520px; }
     .hero-stats { display:flex; flex-wrap:wrap; gap:18px; margin-bottom:26px;
                   font-size:12.5px; color:#F5F3FF; font-weight:500; }
     .hero-buttons { display:flex; gap:12px; flex-wrap:wrap; }
     .btn-primary { display:inline-flex; align-items:center; justify-content:center; gap:8px;
-                   background:var(--primary); color:var(--white); text-decoration:none;
+                   background:var(--primary); color:#fff; text-decoration:none;
                    padding:12px 24px; border-radius:8px; border:0; font-family:inherit;
                    font-size:11.5px; font-weight:800; letter-spacing:.6px; cursor:pointer;
                    box-shadow:0 8px 22px rgba(124,58,237,.38); }
-    .btn-primary:hover { background:var(--dark); }
+    .btn-primary:hover { background:#5B21B6; }
     .btn-outline { display:inline-flex; align-items:center; justify-content:center;
-                   border:1.5px solid var(--white); color:var(--white); background:transparent;
+                   border:1.5px solid #fff; color:#fff; background:transparent;
                    text-decoration:none; padding:11px 22px; border-radius:8px;
                    font-size:11.5px; font-weight:800; letter-spacing:.5px; cursor:pointer; }
-    .btn-outline:hover { background:var(--white); color:var(--dark); }
+    .btn-outline:hover { background:#fff; color:#312E81; }
     .btn-primary.small, .btn-outline.small { padding:9px 15px; font-size:11px; }
 
-    /* HERO IDENTITY CARD (thay cho poster) */
+    /* HERO IDENTITY CARD */
     .hero-art { position:relative; z-index:2; height:100%; display:flex;
                 align-items:center; justify-content:center; }
     .hero-identity { position:relative; width:100%; max-width:380px;
@@ -1591,7 +1616,7 @@ def create_app():
                  display:flex; gap:9px; z-index:8; }
     .hero-dot { width:8px; height:8px; border-radius:999px; border:0; padding:0;
                 background:rgba(255,255,255,.4); cursor:pointer; }
-    .hero-dot.active { width:22px; background:var(--light); }
+    .hero-dot.active { width:22px; background:#A78BFA; }
 
     .section { margin-top:44px; }
     .section-head { display:flex; justify-content:space-between; align-items:flex-end;
@@ -1601,12 +1626,11 @@ def create_app():
     .section-title span { color:var(--primary); }
     .see-all { color:var(--primary); text-decoration:none; font-size:12.5px; font-weight:700; }
 
-    /* ============ MOVIE GRID + IDENTITY CARD ============ */
     .movie-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(168px, 1fr));
                   gap:22px 16px; }
     .movie-card { min-width:0; }
     .identity-wrap { position:relative; aspect-ratio:2/3; border-radius:12px; overflow:hidden;
-                     background:var(--dark); border:1px solid rgba(124,58,237,.25);
+                     background:#312E81; border:1px solid rgba(124,58,237,.25);
                      box-shadow:0 8px 24px rgba(49,46,129,.14);
                      transition:transform .2s, border-color .2s, box-shadow .2s; }
     .movie-card:hover .identity-wrap { transform:translateY(-5px); border-color:var(--primary);
@@ -1617,7 +1641,7 @@ def create_app():
                          radial-gradient(circle at 25% 15%, rgba(255,255,255,.22), transparent 48%),
                          radial-gradient(circle at 80% 85%, rgba(167,139,250,.35), transparent 52%),
                          linear-gradient(160deg, var(--p-bg1,#7C3AED) 0%, var(--p-bg2,#312E81) 82%);
-                       color:var(--white); }
+                       color:#fff; }
     .id-top { display:flex; justify-content:space-between; align-items:flex-start;
               gap:6px; margin-bottom:4px; }
     .id-code { font-family:'JetBrains Mono',monospace; font-size:9px; font-weight:700;
@@ -1646,15 +1670,15 @@ def create_app():
              text-overflow:ellipsis; white-space:nowrap; }
     .fav-btn { position:absolute; top:8px; right:8px; z-index:5; width:30px; height:30px;
                border-radius:50%; border:1px solid rgba(255,255,255,.35);
-               background:rgba(49,46,129,0.82); color:var(--white); display:grid;
+               background:rgba(49,46,129,0.82); color:#fff; display:grid;
                place-items:center; cursor:pointer; font-size:14px; line-height:1; padding:0; }
     .fav-btn:hover { background:var(--primary); transform:scale(1.06); }
-    .fav-btn.active { background:var(--primary); border-color:var(--white);
+    .fav-btn.active { background:var(--primary); border-color:#fff;
                       box-shadow:0 0 14px rgba(124,58,237,.7); }
     .poster-overlay { position:absolute; inset:0; z-index:3; display:flex;
                       align-items:center; justify-content:center;
                       background:linear-gradient(0deg, rgba(49,46,129,.85), rgba(124,58,237,.3));
-                      color:var(--white); text-decoration:none; font-size:11px;
+                      color:#fff; text-decoration:none; font-size:11px;
                       font-weight:700; letter-spacing:.5px; opacity:0; transition:opacity .2s; }
     .identity-wrap:hover .poster-overlay { opacity:1; }
     .movie-card-body { padding:10px 2px 0; }
@@ -1667,23 +1691,21 @@ def create_app():
     .btn-remove { margin-top:7px; width:100%; padding:6px; font-size:11px; font-weight:600;
                   color:var(--dark); background:var(--bg); border:1px solid var(--light);
                   border-radius:6px; cursor:pointer; font-family:inherit; }
-    .btn-remove:hover { background:var(--primary); color:var(--white); }
+    .btn-remove:hover { background:var(--primary); color:#fff; }
 
-    /* GENRES */
     .genre-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr));
                   gap:16px; }
     .genre-card { position:relative; padding:22px; border-radius:14px; text-decoration:none;
-                  color:var(--white); overflow:hidden;
-                  background:linear-gradient(135deg, var(--primary), var(--dark));
+                  color:#fff; overflow:hidden;
+                  background:linear-gradient(135deg, #7C3AED, #312E81);
                   border:1px solid rgba(167,139,250,.3); }
-    .genre-card:nth-child(3n+2) { background:linear-gradient(135deg, var(--dark), var(--primary)); }
-    .genre-card:nth-child(3n+3) { background:linear-gradient(135deg, var(--light), var(--primary)); color:var(--dark); }
+    .genre-card:nth-child(3n+2) { background:linear-gradient(135deg, #312E81, #7C3AED); }
+    .genre-card:nth-child(3n+3) { background:linear-gradient(135deg, #A78BFA, #7C3AED); color:#1a1836; }
     .genre-card:hover { transform:translateY(-4px); }
     .genre-card h3 { font-family:Poppins,Inter,sans-serif; font-size:18px; margin:0 0 5px; }
     .genre-card .raw { font-size:10.5px; text-transform:uppercase; letter-spacing:.6px; opacity:.8; }
     .genre-card .count { margin-top:14px; font-size:12px; font-weight:800; }
 
-    /* FILTER + TABLE */
     .filter-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center;
                   margin:16px 0 18px; padding:14px 16px; background:var(--white);
                   border:1px solid var(--border); border-radius:14px; }
@@ -1695,14 +1717,14 @@ def create_app():
     .data-table-wrap { overflow-x:auto; border-radius:14px; border:1px solid var(--border);
                        background:var(--white); }
     .data-table { width:100%; border-collapse:collapse; min-width:1080px; font-size:12.5px; }
-    .data-table th { text-align:left; padding:12px 14px; color:var(--white);
-                     background:var(--dark); font-size:10.5px; letter-spacing:.6px;
+    .data-table th { text-align:left; padding:12px 14px; color:#fff;
+                     background:#312E81; font-size:10.5px; letter-spacing:.6px;
                      text-transform:uppercase; }
+    [data-theme="dark"] .data-table th { background:#2a2752; color:#E9D5FF; }
     .data-table td { padding:11px 14px; border-bottom:1px solid var(--border); }
     .data-table tr:hover td { background:var(--bg); }
     .table-title-cell { display:flex; align-items:center; gap:10px; min-width:260px; }
 
-    /* MINI IDENTITY (thay cho mini-poster trong bảng) */
     .mini-identity { width:52px; height:72px; border-radius:8px; overflow:hidden;
                      flex-shrink:0; background:
                        radial-gradient(circle at 30% 20%, rgba(255,255,255,.25), transparent 55%),
@@ -1727,8 +1749,9 @@ def create_app():
     .tag-chip, .genre-chip { display:inline-block; padding:2px 7px; border-radius:999px;
                              font-size:10px; margin:1px 3px 1px 0; text-decoration:none;
                              white-space:nowrap; font-weight:600; }
-    .genre-chip { background:#EDE9FE; color:var(--dark); border:1px solid var(--light); }
-    .genre-chip:hover { background:var(--primary); color:var(--white); }
+    .genre-chip { background:#EDE9FE; color:#312E81; border:1px solid #A78BFA; }
+    [data-theme="dark"] .genre-chip { background:rgba(167,139,250,.2); color:#E9D5FF; }
+    .genre-chip:hover { background:var(--primary); color:#fff; }
     .tag-chip { background:var(--bg); color:var(--primary); border:1px solid rgba(167,139,250,.45); }
     .link-chip { color:var(--primary); text-decoration:none; font-size:11px;
                  margin-right:8px; font-weight:700; }
@@ -1737,25 +1760,22 @@ def create_app():
                          padding:6px 10px; border-radius:6px; font-size:11px;
                          text-decoration:none; border:1px solid var(--light);
                          color:var(--dark); background:var(--white); font-weight:600; }
-    .btn-outline-small:hover { background:var(--primary); color:var(--white); }
+    .btn-outline-small:hover { background:var(--primary); color:#fff; }
     .table-fav { position:static; width:28px; height:28px; }
 
     .pagination { display:flex; gap:6px; justify-content:center; flex-wrap:wrap; margin-top:26px; }
     .page-link { padding:8px 12px; border-radius:8px; text-decoration:none;
                  background:var(--white); color:var(--dark); font-size:12px;
                  border:1px solid var(--border); font-weight:600; }
-    .page-link.active { background:var(--primary); border-color:var(--primary); color:var(--white); }
+    .page-link.active { background:var(--primary); border-color:var(--primary); color:#fff; }
     .page-link.disabled { opacity:.35; pointer-events:none; }
     .page-ellipsis { color:var(--muted); padding:8px 4px; font-size:12px; }
 
-    /* MOVIE DETAIL */
     .back-link { display:inline-flex; align-items:center; gap:8px; color:var(--primary);
                  text-decoration:none; font-size:13px; font-weight:600; margin:6px 0 16px; }
     .detail-header { display:grid; grid-template-columns:300px 1fr; gap:32px;
                      padding:28px; border-radius:20px; border:1px solid var(--border);
                      background:var(--white); }
-
-    /* DETAIL IDENTITY CARD */
     .detail-identity { position:relative; border-radius:16px; overflow:hidden;
                        background:
                          radial-gradient(circle at 25% 15%, rgba(255,255,255,.22), transparent 50%),
@@ -1792,22 +1812,23 @@ def create_app():
                        color:var(--muted); font-size:13px; margin-bottom:14px; }
     .detail-rating { color:var(--primary); font-weight:800; }
     .detail-synopsis { color:#3f3b6b; font-size:14px; line-height:1.7; max-width:800px; }
+    [data-theme="dark"] .detail-synopsis { color:#C4B5FD; }
     .detail-tags { margin:14px 0; }
     .detail-actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:20px; }
     .detail-fav-btn { position:static; width:auto; height:auto; border-radius:8px;
                       padding:10px 16px; font-size:12px; display:inline-flex; gap:8px;
                       background:var(--primary); border-color:var(--primary); }
     .detail-fav-btn:not(.active) { background:var(--bg); color:var(--dark); border-color:var(--light); }
-    .sim-meta { color:var(--primary); font-size:10.5px; margin-top:5px; line-height:1.4; font-weight:600; }
 
-    /* AUTH / ACCOUNT */
     .auth-wrap { max-width:460px; margin:34px auto; }
     .auth-card { background:var(--white); border:1px solid var(--border);
                  border-radius:20px; padding:34px; box-shadow:0 22px 60px rgba(49,46,129,.12); }
-    .auth-card h1 { font-family:Poppins,Inter,sans-serif; font-size:26px; margin:0 0 6px; }
+    .auth-card h1 { font-family:Poppins,Inter,sans-serif; font-size:26px; margin:0 0 6px;
+                    color:var(--dark); }
     .auth-card .sub { color:var(--muted); font-size:13px; margin-bottom:22px; }
     .form-group { margin-bottom:16px; }
-    .form-group label { display:block; font-size:12px; font-weight:700; margin-bottom:6px; }
+    .form-group label { display:block; font-size:12px; font-weight:700; margin-bottom:6px;
+                        color:var(--dark); }
     .form-group input { width:100%; background:var(--bg); border:1px solid var(--border);
                         border-radius:10px; padding:12px 14px; color:var(--dark);
                         font-size:14px; outline:none; font-family:inherit; }
@@ -1823,15 +1844,22 @@ def create_app():
     .account-grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
     .panel { background:var(--white); border:1px solid var(--border); border-radius:16px;
              padding:24px; }
-    .panel h3 { font-family:Poppins,Inter,sans-serif; margin:0 0 14px; font-size:17px; }
+    .panel h3 { font-family:Poppins,Inter,sans-serif; margin:0 0 14px; font-size:17px;
+                color:var(--dark); }
     .info-row { display:flex; justify-content:space-between; gap:12px; padding:9px 0;
                 border-bottom:1px dashed var(--border); font-size:13px; }
     .empty-box { text-align:center; padding:50px 24px; border-radius:16px;
                  background:var(--white); border:1.5px dashed var(--light); color:var(--muted); }
     .empty-box h2 { font-family:Poppins,Inter,sans-serif; color:var(--dark); margin:0 0 8px; }
-    .site-footer { background:var(--dark); color:#DDD6FE; padding:26px 20px;
+    .site-footer { background:#312E81; color:#DDD6FE; padding:26px 20px;
                    text-align:center; font-size:12px; margin-top:auto; }
-    .site-footer strong { color:var(--white); }
+    [data-theme="dark"] .site-footer { background:#0a0817; color:#C4B5FD; }
+    .site-footer strong { color:#fff; }
+    [data-theme="dark"] .site-footer strong { color:#E9D5FF; }
+
+    /* Dark overrides for specific text colors that use --dark variable as text */
+    /* (all text using var(--dark) now becomes light automatically because variable flipped) */
+
     @media (max-width:980px) {
       .header-inner { flex-wrap:wrap; }
       .main-nav { order:3; width:100%; overflow-x:auto; gap:18px; }
@@ -1870,6 +1898,9 @@ def create_app():
           <input name="q" value="{{ header_q }}" placeholder="Tìm phim...">
           <button type="submit" aria-label="Tìm kiếm">⌕</button>
         </form>
+        <button type="button" class="theme-toggle" data-theme-toggle title="Đổi giao diện Sáng/Tối" aria-label="Chuyển giao diện">
+          <span data-theme-icon>🌙</span>
+        </button>
         {% if current_user %}
         <a class="user-chip" href="/account">👤 {{ current_user.username }} <span class="fav-badge" id="fav-count-badge">{{ fav_count }}</span></a>
         <form method="post" action="/logout" style="display:inline">
@@ -1885,10 +1916,11 @@ def create_app():
     {% block content %}{% endblock %}
   </main>
   <footer class="site-footer">
-    <strong>KRYZON · MovieMatch</strong> — Purple Cinema Theme · 12 thể loại · Identity Card (không dùng ảnh)
+    <strong>KRYZON · MovieMatch</strong> — Purple Cinema · 12 thể loại · Identity Card · Sáng/Tối
   </footer>
   <script>
     (function () {
+      // === HERO SLIDER ===
       var slides = Array.prototype.slice.call(document.querySelectorAll('.hero-slide'));
       var dots = Array.prototype.slice.call(document.querySelectorAll('.hero-dot'));
       var idx = 0, timer = null;
@@ -1904,6 +1936,8 @@ def create_app():
       }
       dots.forEach(function (d, i) { d.addEventListener('click', function () { show(i); start(); }); });
       show(0); start();
+
+      // === FAVORITE TOGGLE ===
       document.addEventListener('click', async function (e) {
         var btn = e.target.closest('[data-fav-btn]');
         if (!btn) return;
@@ -1911,7 +1945,10 @@ def create_app():
         var mid = btn.getAttribute('data-fav-btn');
         try {
           var res = await fetch('/api/favorites/toggle/' + mid, { method: 'POST', credentials: 'same-origin' });
-          if (res.status === 401) { window.location.href = '/login?next=' + encodeURIComponent(window.location.pathname); return; }
+          if (res.status === 401) {
+            window.location.href = '/login?next=' + encodeURIComponent(window.location.pathname);
+            return;
+          }
           var data = await res.json();
           if (!res.ok) return;
           document.querySelectorAll('[data-fav-btn="' + mid + '"]').forEach(function (b) {
@@ -1921,6 +1958,28 @@ def create_app():
           if (badge) badge.textContent = data.count;
         } catch (err) {}
       });
+
+      // === THEME TOGGLE ===
+      var currentTheme = document.documentElement.getAttribute('data-theme') || 'light';
+      function updateThemeIcons() {
+        document.querySelectorAll('[data-theme-icon]').forEach(function (el) {
+          el.textContent = currentTheme === 'dark' ? '☀️' : '🌙';
+        });
+      }
+      document.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-theme-toggle]');
+        if (!btn) return;
+        e.preventDefault();
+        currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+        if (currentTheme === 'dark') {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        } else {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+        try { localStorage.setItem('kryzon-theme', currentTheme); } catch (err) {}
+        updateThemeIcons();
+      });
+      updateThemeIcons();
     })();
   </script>
 </body>
@@ -2370,13 +2429,13 @@ def create_app():
 <div class="auth-wrap">
   <div class="auth-card">
     <h1>Đăng ký tài khoản</h1>
-    <div class="sub">Tạo tài khoản mới để bắt đầu sử dụng KRYZON MovieMatch.</div>
+    <div class="sub">Bước 1/2 — Tạo tài khoản mới. Sau khi đăng ký, bạn sẽ được chuyển đến trang đăng nhập.</div>
     {% if error %}<div class="form-error">{{ error }}</div>{% endif %}
     <form method="post" action="/register">
       <div class="form-group"><label>Tên đăng nhập</label>
-        <input name="username" value="{{ username }}" required autofocus minlength="3"></div>
+        <input name="username" value="{{ username }}" required autofocus minlength="3" placeholder="Ít nhất 3 ký tự"></div>
       <div class="form-group"><label>Mật khẩu</label>
-        <input name="password" type="password" required minlength="6"></div>
+        <input name="password" type="password" required minlength="6" placeholder="Ít nhất 6 ký tự"></div>
       <div class="form-group"><label>Xác nhận mật khẩu</label>
         <input name="password_confirm" type="password" required minlength="6"></div>
       <button class="btn-primary wide" type="submit">ĐĂNG KÝ</button>
@@ -2429,6 +2488,7 @@ def create_app():
 
     app = FastAPI(title="KRYZON MovieMatch")
 
+    # ---- Auth gate ----
     class AuthGateMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
             path = request.url.path
@@ -2468,10 +2528,12 @@ def create_app():
         finally:
             db.close()
 
+    # ---- Public ----
     @app.get("/health")
     def health():
         return {"status": "ok", "db_ready": RUNTIME["db_ready"]}
 
+    # ---- Register ----
     @app.get("/register")
     def register_get(request: Request, next: str = Query("")):
         db = SessionLocal()
@@ -2507,6 +2569,7 @@ def create_app():
                         httponly=False, samesite="lax")
         return resp
 
+    # ---- Login ----
     @app.get("/login")
     def login_get(request: Request, registered: int = Query(0), next: str = Query("")):
         db = SessionLocal()
@@ -2526,7 +2589,7 @@ def create_app():
             user = authenticate_user(db, username, password)
             if not user:
                 return render(request, "login.html", username=username,
-                              error="Tên đăng nhập hoặc mật khẩu không đúng.",
+                              error="Tên đăng nhập hoặc mật khẩu không đúng. Nếu chưa có tài khoản, hãy đăng ký trước.",
                               registered=False, next_url=safe_next(next))
         finally:
             db.close()
@@ -2538,18 +2601,22 @@ def create_app():
                         httponly=False, samesite="lax")
         return resp
 
+    # ---- Logout ----
     @app.post("/logout")
     def logout_post():
         resp = RedirectResponse("/login", status_code=303)
         resp.delete_cookie("mm_session")
         return resp
 
+    # ---- Home ----
     @app.get("/")
     def home(request: Request):
         db = SessionLocal()
         try:
             cu = get_current_user(request, db)
-            fav_ids = set(get_favorite_ids_ordered(db, cu)) if cu else set()
+            if not cu:
+                return RedirectResponse("/login", status_code=303)
+            fav_ids = set(get_favorite_ids_ordered(db, cu))
             genres = get_categories_cached(db)
             hot, _ = list_movies_service(db, sort="count_desc", page=1, page_size=12)
             new, _ = list_movies_service(db, sort="year_desc", page=1, page_size=12)
@@ -2576,13 +2643,16 @@ def create_app():
         finally:
             db.close()
 
+    # ---- Movies list ----
     @app.get("/movies")
     def movies_page(request: Request, q: str = Query(""), genre: str = Query(""),
                     sort: str = Query("count_desc"), page: int = Query(1)):
         db = SessionLocal()
         try:
             cu = get_current_user(request, db)
-            fav_ids = set(get_favorite_ids_ordered(db, cu)) if cu else set()
+            if not cu:
+                return RedirectResponse("/login", status_code=303)
+            fav_ids = set(get_favorite_ids_ordered(db, cu))
             genres = get_categories_cached(db)
             page_size = 24
             movies, total = list_movies_service(db, q=q, category_slug=genre,
@@ -2601,12 +2671,15 @@ def create_app():
         finally:
             db.close()
 
+    # ---- Genres ----
     @app.get("/genres")
     def genres_page(request: Request):
         db = SessionLocal()
         try:
             cu = get_current_user(request, db)
-            fav_ids = set(get_favorite_ids_ordered(db, cu)) if cu else set()
+            if not cu:
+                return RedirectResponse("/login", status_code=303)
+            fav_ids = set(get_favorite_ids_ordered(db, cu))
             genres = get_categories_cached(db)
             tpl = env.get_template("genres.html")
             return HTMLResponse(tpl.render(
@@ -2626,7 +2699,9 @@ def create_app():
             if not cat:
                 return RedirectResponse("/genres", status_code=303)
             cu = get_current_user(request, db)
-            fav_ids = set(get_favorite_ids_ordered(db, cu)) if cu else set()
+            if not cu:
+                return RedirectResponse("/login", status_code=303)
+            fav_ids = set(get_favorite_ids_ordered(db, cu))
             genres = get_categories_cached(db)
             page_size = 24
             movies, total = list_movies_service(db, category_slug=slug, sort="count_desc",
@@ -2645,6 +2720,7 @@ def create_app():
         finally:
             db.close()
 
+    # ---- Movie detail ----
     @app.get("/movie/{movie_id}")
     def movie_detail_page(movie_id: int, request: Request):
         db = SessionLocal()
@@ -2653,7 +2729,9 @@ def create_app():
             if not movie:
                 return RedirectResponse("/movies", status_code=303)
             cu = get_current_user(request, db)
-            fav_ids = set(get_favorite_ids_ordered(db, cu)) if cu else set()
+            if not cu:
+                return RedirectResponse("/login", status_code=303)
+            fav_ids = set(get_favorite_ids_ordered(db, cu))
             genres = get_categories_cached(db)
             similar = get_similar_service(db, movie_id, limit=12)
             tpl = env.get_template("movie_detail.html")
@@ -2666,12 +2744,15 @@ def create_app():
         finally:
             db.close()
 
+    # ---- Search ----
     @app.get("/search")
     def search_page(request: Request, q: str = Query("")):
         db = SessionLocal()
         try:
             cu = get_current_user(request, db)
-            fav_ids = set(get_favorite_ids_ordered(db, cu)) if cu else set()
+            if not cu:
+                return RedirectResponse("/login", status_code=303)
+            fav_ids = set(get_favorite_ids_ordered(db, cu))
             genres = get_categories_cached(db)
             movies, total = list_movies_service(db, q=q, sort="count_desc",
                                                 page=1, page_size=48)
@@ -2685,6 +2766,7 @@ def create_app():
         finally:
             db.close()
 
+    # ---- Favorites ----
     @app.get("/favorites")
     def favorites_page(request: Request):
         db = SessionLocal()
@@ -2730,6 +2812,7 @@ def create_app():
         finally:
             db.close()
 
+    # ---- Account ----
     @app.get("/account")
     def account_page(request: Request):
         db = SessionLocal()
