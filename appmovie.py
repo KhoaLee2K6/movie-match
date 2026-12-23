@@ -1043,7 +1043,7 @@ def build_fallback_store() -> dict:
 # ============================================================================
 
 def create_app():
-    from fastapi import FastAPI, Form, Request
+    from fastapi import FastAPI, Form, Query, Request
     from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
     from jinja2 import DictLoader, Environment
     from sqlalchemy import bindparam, create_engine, text
