@@ -5,12 +5,14 @@ KRYZON — MovieMatch (single-file complete application) — v2.
 • 12 multi-label genre categories (Drama, Comedy, Thriller–Mystery, Action,
   Romance, Adventure, Crime, Sci-Fi, Horror, Animation–Children, Fantasy,
   Documentary & Other).
+• Union of 12 categories = 9.742 unique movies (every movie falls into at
+  least one category via fallback).
+• Sum of category counts (multi-label) = 21.037 (matches Excel).
 • Hero carousel keeps poster/backdrop images for ~9 featured movies.
-• All list views below the hero are TEXT-ONLY: identified by movie_id,
-  title, genres, tags, average rating, behavior bar, links.
+• All list views below the hero are TEXT-ONLY.
 • Light/Dark theme toggle (default Light, persisted in localStorage).
-• PostgreSQL is used only when it contains at least MIN_DB_MOVIES movies and
-  at least as many movies as movies.csv. Otherwise the app uses CSVs directly.
+• PostgreSQL is used only when it contains ≥ MIN_DB_MOVIES movies and
+  ≥ as many movies as movies.csv. Otherwise the app uses CSVs directly.
 """
 
 import base64
@@ -122,7 +124,6 @@ BACKDROP_PATHS = {
     318: "/kXfqcdQKsToO0OUXHcrrNCHDBzO.jpg",
 }
 
-# 9 phim nổi bật cho hero carousel
 FEATURED_IDS = [122912, 2571, 58559, 79132, 109487, 296, 858, 260, 1]
 
 RUNTIME_BY_ID = {
@@ -201,6 +202,7 @@ GENRE_VN = {
 
 # 12 nhóm thể loại — MULTI-LABEL. Mỗi phim có thể thuộc nhiều nhóm.
 # Tổng lượt phân loại = 21.037 (khớp Excel).
+# Union (số phim unique được bao phủ) = 9.742.
 GENRE_CATEGORIES = [
     {"slug": "drama",              "name": "Drama",                "vn": "Chính kịch",           "match": {"Drama"}},
     {"slug": "comedy",             "name": "Comedy",               "vn": "Hài hước",             "match": {"Comedy"}},
@@ -368,7 +370,6 @@ def decorate_movie(d: dict) -> dict:
     d["rating10"] = round(avg * 2, 1) if avg > 0 else 0.0
     d["rating_count"] = int(float(d.get("rating_count") or 0))
 
-    # Hành vi người dùng: 0..100 (càng nhiều lượt đánh giá càng cao)
     rc = d["rating_count"]
     d["behavior_pct"] = min(100, int(round(rc / 500 * 100))) if rc else 0
 
@@ -1197,6 +1198,7 @@ def build_fallback_store() -> dict:
     total_labels = sum(cat_counts.values())
 
     print(f"[MovieMatch] INFO: Fallback store: {total_movies:,} movies")
+    print(f"[MovieMatch] INFO: Tổng số phim unique (union 12 thể loại) = {total_movies:,}")
     print(f"[MovieMatch] INFO: Tổng lượt phân loại (multi-label) = {total_labels:,}")
 
     mismatches = []
@@ -1209,10 +1211,10 @@ def build_fallback_store() -> dict:
         for line in mismatches:
             print(f"    - {line}")
     else:
-        print("[MovieMatch] INFO: ✓ Cả 12 thể loại khớp đúng bảng Excel.")
+        print("[MovieMatch] INFO: ✓ Cả 12 thể loại khớp đúng bảng Excel (multi-label = 21.037).")
 
     if total_movies == 9742:
-        print("[MovieMatch] INFO: Đúng 9.742 phim từ MovieLens Latest Small.")
+        print("[MovieMatch] INFO: ✓ Đúng 9.742 phim unique từ MovieLens Latest Small.")
     elif total_movies > 0:
         print(f"[MovieMatch] WARN: Có {total_movies:,} phim, không phải 9.742.")
     return store
@@ -1223,7 +1225,7 @@ def build_fallback_store() -> dict:
 # ============================================================================
 
 def create_app():
-    from fastapi import FastAPI, Form, Query, Request
+    from fastapi import Depends, FastAPI, Form, Query, Request
     from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
     from jinja2 import DictLoader, Environment
     from sqlalchemy import bindparam, create_engine, text
@@ -1334,7 +1336,7 @@ def create_app():
             for cat in get_movie_categories(g_list):
                 counts[cat["slug"]] = counts.get(cat["slug"], 0) + 1
 
-        if RUNTIME["db_ready"]:
+        if RUNTIME["db_ready"] and db is not None:
             try:
                 rows = db.execute(text("SELECT genres FROM movies")).scalars().all()
                 for g_str in rows:
@@ -1361,6 +1363,9 @@ def create_app():
             out.append(item)
         RUNTIME["genres_cache"] = out
         return out
+
+    def get_nav_genres() -> list:
+        return get_categories_cached(None)
 
     SQL_YEAR_EXPR = (
         r"COALESCE(CAST(substring(title from '\(([0-9]{4})\)') AS INTEGER), 0)"
@@ -1390,7 +1395,6 @@ def create_app():
         return "(" + " OR ".join(parts) + ")"
 
     def add_category_clause(cat: dict, params: dict, prefix: str) -> str:
-        """Multi-label: phim thuộc category nếu genres chứa BẤT KỲ token nào của nhóm."""
         if cat["slug"] == "documentary-other":
             union_clause = add_genre_match_clause(
                 sorted(ALL_MATCHED_RAW_GENRES), params, prefix + "all"
@@ -2011,7 +2015,6 @@ def create_app():
     .page-title span{color:var(--primary);}
     .page-sub{color:var(--muted);font-size:13px;margin-top:6px;}
 
-    /* HERO — GIỮ ẢNH */
     .hero-frame{
       position:relative;border-radius:20px;overflow:hidden;background:var(--dark);
       box-shadow:0 24px 60px rgba(49,46,129,.24);
@@ -2106,10 +2109,8 @@ def create_app():
     .see-all{color:var(--primary);text-decoration:none;font-size:12.5px;font-weight:700;}
     .see-all:hover{color:var(--ink);text-decoration:underline;}
 
-    /* MOVIE GRID */
     .movie-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px;}
 
-    /* TEXT-ONLY CARD (dùng khắp nơi dưới Hero) */
     .tcard{
       position:relative;border-radius:12px;overflow:hidden;background:var(--surface);
       border:1px solid var(--border);box-shadow:var(--shadow-sm);
@@ -2154,7 +2155,6 @@ def create_app():
     .tcard-cta{font-size:11px;font-weight:700;color:var(--primary);text-decoration:none;white-space:nowrap;}
     .tcard-cta:hover{color:var(--ink);}
 
-    /* GENRES */
     .genre-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;}
     .genre-card{
       position:relative;padding:22px;border-radius:14px;text-decoration:none;
@@ -2171,7 +2171,6 @@ def create_app():
     .genre-card .raw{font-size:10.5px;text-transform:uppercase;letter-spacing:.6px;opacity:.8;}
     .genre-card .count{margin-top:14px;font-size:12px;font-weight:800;opacity:.95;}
 
-    /* FILTER + TABLE */
     .filter-bar{
       display:flex;flex-wrap:wrap;gap:10px;align-items:center;
       margin:16px 0 18px;padding:14px 16px;background:var(--surface);
@@ -2228,7 +2227,6 @@ def create_app():
     .page-link.disabled{opacity:.35;pointer-events:none;}
     .page-ellipsis{color:var(--muted);padding:8px 4px;font-size:12px;}
 
-    /* DETAIL */
     .back-link{
       display:inline-flex;align-items:center;gap:8px;color:var(--primary);
       text-decoration:none;font-size:13px;font-weight:600;margin:6px 0 16px;
@@ -2253,7 +2251,6 @@ def create_app():
     .detail-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:20px;align-items:center;}
     .sim-meta{color:var(--primary);font-size:10.5px;margin-top:5px;line-height:1.4;font-weight:600;}
 
-    /* AUTH / ACCOUNT */
     .auth-wrap{max-width:460px;margin:34px auto;}
     .auth-card{
       background:var(--surface);border:1px solid var(--border);
@@ -2321,18 +2318,18 @@ def create_app():
     <div class="header-inner">
       <a class="brand" href="/">KRYZON<span class="brand-dot">.</span></a>
       <nav class="main-nav">
-        <a class="nav-link {% if request.url.path == '/' %}active{% endif %}" href="/">Trang chủ</a>
-        <a class="nav-link {% if request.url.path.startswith('/movies') or request.url.path.startswith('/movie/') %}active{% endif %}" href="/movies">Danh sách phim</a>
+        <a class="nav-link {% if request and request.url.path == '/' %}active{% endif %}" href="/">Trang chủ</a>
+        <a class="nav-link {% if request and (request.url.path.startswith('/movies') or request.url.path.startswith('/movie/')) %}active{% endif %}" href="/movies">Danh sách phim</a>
         <div class="nav-dropdown">
-          <a class="nav-link {% if request.url.path.startswith('/genres') %}active{% endif %}" href="/genres">Thể loại ▾</a>
+          <a class="nav-link {% if request and request.url.path.startswith('/genres') %}active{% endif %}" href="/genres">Thể loại ▾</a>
           <div class="dropdown-menu">
             {% for g in nav_genres %}
             <a href="/genres/{{ g.url }}">{{ g.vn }} <small>{{ g.count }}</small></a>
             {% endfor %}
           </div>
         </div>
-        <a class="nav-link {% if request.url.path.startswith('/favorites') %}active{% endif %}" href="/favorites">Yêu thích</a>
-        <a class="nav-link {% if request.url.path.startswith('/search') %}active{% endif %}" href="/search">Tìm kiếm</a>
+        <a class="nav-link {% if request and request.url.path.startswith('/favorites') %}active{% endif %}" href="/favorites">Yêu thích</a>
+        <a class="nav-link {% if request and request.url.path.startswith('/search') %}active{% endif %}" href="/search">Tìm kiếm</a>
       </nav>
       <div class="header-actions">
         <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Chuyển giao diện">🌙</button>
@@ -2558,7 +2555,7 @@ def create_app():
 <div class="page-head">
   <div>
     <h1 class="page-title">Danh sách <span>phim</span></h1>
-    <div class="page-sub">{{ total }} kết quả · tổng 9.742 phim · 12 thể loại (multi-label) · không hiển thị ảnh</div>
+    <div class="page-sub">{{ total }} kết quả · tổng 9.742 phim unique · 12 thể loại (multi-label) · không hiển thị ảnh</div>
   </div>
 </div>
 
@@ -2741,8 +2738,8 @@ def create_app():
 {% block content %}
 <div class="page-head">
   <div>
-    <h1 class="page-title">Khám phá <span>thể loại</span></h1>
-    <div class="page-sub">12 nhóm thể loại (multi-label) · tổng lượt phân loại = 21.037</div>
+    <h1 class="page-title">12 <span>thể loại</span></h1>
+    <div class="page-sub">Multi-label: mỗi phim có thể thuộc nhiều nhóm · union = 9.742 phim unique · tổng lượt gán nhãn = 21.037</div>
   </div>
 </div>
 <div class="genre-grid">
@@ -2764,8 +2761,8 @@ def create_app():
 <a class="back-link" href="/genres">← Tất cả thể loại</a>
 <div class="page-head">
   <div>
-    <h1 class="page-title">{{ category.vn }} <span>({{ category.name }})</span></h1>
-    <div class="page-sub">{{ total }} phim · sắp xếp: {{ sort_label }}</div>
+    <h1 class="page-title">{{ category.vn }}</h1>
+    <div class="page-sub">{{ category.name }} · {{ total }} phim (multi-label) · union tất cả 12 nhóm = 9.742</div>
   </div>
 </div>
 
@@ -2780,7 +2777,6 @@ def create_app():
     <option value="title_desc" {% if sort == 'title_desc' %}selected{% endif %}>Tên Z → A</option>
   </select>
   <button class="btn-primary small" type="submit">Lọc</button>
-  <a class="btn-outline small" href="/genres/{{ category.slug }}" style="border-color:var(--light);color:var(--ink)">Xóa lọc</a>
 </form>
 
 {% if movies %}
@@ -2798,7 +2794,7 @@ def create_app():
 </nav>
 {% endif %}
 {% else %}
-<div class="empty-box"><h2>Không có phim</h2><p>Thể loại này chưa có phim phù hợp.</p></div>
+<div class="empty-box"><h2>Không có phim trong thể loại này</h2><p>Thử lại với bộ lọc khác.</p></div>
 {% endif %}
 {% endblock %}
 """
@@ -2810,61 +2806,63 @@ def create_app():
 <div class="page-head">
   <div>
     <h1 class="page-title">Tìm <span>kiếm</span></h1>
-    <div class="page-sub">{{ total }} kết quả cho "{{ q }}"</div>
+    <div class="page-sub">{% if q %}{{ total }} kết quả cho "{{ q }}"{% else %}Nhập từ khóa để tìm phim{% endif %}</div>
   </div>
 </div>
+
 <form class="filter-bar" method="get" action="/search">
-  <input name="q" value="{{ q }}" placeholder="Nhập tên phim cần tìm...">
+  <input name="q" value="{{ q }}" placeholder="Tên phim..." autofocus>
   <button class="btn-primary small" type="submit">Tìm</button>
-  {% if q %}<a class="btn-outline small" href="/search" style="border-color:var(--light);color:var(--ink)">Xóa</a>{% endif %}
 </form>
-{% if movies %}
-<div class="movie-grid">
-  {% for movie in movies %}{{ movie_card(movie, fav_ids) }}{% endfor %}
-</div>
-{% if pages|length > 1 %}
-<nav class="pagination">
-  <a class="page-link {% if page <= 1 %}disabled{% endif %}" href="/search?q={{ q }}&page={{ page - 1 }}">‹ Trước</a>
-  {% for p in pages %}
-    {% if p is none %}<span class="page-ellipsis">…</span>
-    {% else %}<a class="page-link {% if p == page %}active{% endif %}" href="/search?q={{ q }}&page={{ p }}">{{ p }}</a>{% endif %}
-  {% endfor %}
-  <a class="page-link {% if page >= total_pages %}disabled{% endif %}" href="/search?q={{ q }}&page={{ page + 1 }}">Sau ›</a>
-</nav>
-{% endif %}
-{% elif q %}
-<div class="empty-box"><h2>Không tìm thấy kết quả</h2><p>Thử từ khóa khác.</p></div>
-{% else %}
-<div class="empty-box"><h2>Nhập từ khóa để bắt đầu</h2><p>Tìm theo tên phim.</p></div>
+
+{% if q %}
+  {% if movies %}
+  <div class="movie-grid">
+    {% for movie in movies %}{{ movie_card(movie, fav_ids) }}{% endfor %}
+  </div>
+  {% if pages|length > 1 %}
+  <nav class="pagination">
+    <a class="page-link {% if page <= 1 %}disabled{% endif %}" href="/search?q={{ q }}&page={{ page - 1 }}">‹ Trước</a>
+    {% for p in pages %}
+      {% if p is none %}<span class="page-ellipsis">…</span>
+      {% else %}<a class="page-link {% if p == page %}active{% endif %}" href="/search?q={{ q }}&page={{ p }}">{{ p }}</a>{% endif %}
+    {% endfor %}
+    <a class="page-link {% if page >= total_pages %}disabled{% endif %}" href="/search?q={{ q }}&page={{ page + 1 }}">Sau ›</a>
+  </nav>
+  {% endif %}
+  {% else %}
+  <div class="empty-box"><h2>Không tìm thấy</h2><p>Thử từ khóa khác.</p></div>
+  {% endif %}
 {% endif %}
 {% endblock %}
 """
 
     FAVORITES_HTML = r"""{% extends "base.html" %}
 {% from "macros.html" import movie_card %}
-{% block title %}Phim yêu thích — KRYZON{% endblock %}
+{% block title %}Yêu thích — KRYZON{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
     <h1 class="page-title">Phim <span>yêu thích</span></h1>
-    <div class="page-sub">{{ movies|length }} phim trong danh sách</div>
+    <div class="page-sub">{{ movies|length }} phim đã lưu</div>
   </div>
 </div>
+
 {% if not current_user %}
 <div class="empty-box">
-  <h2>Cần đăng nhập</h2>
-  <p>Đăng nhập để xem và quản lý phim yêu thích.</p>
-  <p style="margin-top:14px;"><a class="btn-primary" href="/login?next=/favorites">ĐĂNG NHẬP</a></p>
+  <h2>Đăng nhập để xem yêu thích</h2>
+  <p>Vui lòng đăng nhập để lưu và xem phim yêu thích của bạn.</p>
+  <a class="btn-primary" href="/login?next=/favorites" style="margin-top:14px;">ĐĂNG NHẬP</a>
 </div>
 {% elif movies %}
 <div class="movie-grid">
-  {% for movie in movies %}{{ movie_card(movie, fav_ids, show_remove=true) }}{% endfor %}
+  {% for movie in movies %}{{ movie_card(movie, fav_ids) }}{% endfor %}
 </div>
 {% else %}
 <div class="empty-box">
   <h2>Chưa có phim yêu thích</h2>
-  <p>Nhấn ♥ trên thẻ phim để thêm vào danh sách.</p>
-  <p style="margin-top:14px;"><a class="btn-primary" href="/movies">KHÁM PHÁ PHIM</a></p>
+  <p>Nhấn ♥ trên bất kỳ phim nào để thêm vào đây.</p>
+  <a class="btn-primary" href="/movies" style="margin-top:14px;">KHÁM PHÁ PHIM</a>
 </div>
 {% endif %}
 {% endblock %}
@@ -2876,21 +2874,22 @@ def create_app():
 <div class="auth-wrap">
   <div class="auth-card">
     <h1>Đăng nhập</h1>
-    <div class="sub">Truy cập vào bộ sưu tập phim của bạn.</div>
+    <div class="sub">Chào mừng trở lại KRYZON</div>
     {% if error %}<div class="form-error">{{ error }}</div>{% endif %}
+    {% if success %}<div class="form-success">{{ success }}</div>{% endif %}
     <form method="post" action="/login">
-      <input type="hidden" name="next" value="{{ next_url or '/' }}">
+      <input type="hidden" name="next" value="{{ next_url }}">
       <div class="form-group">
         <label>Tên đăng nhập</label>
-        <input name="username" required autofocus value="{{ username or '' }}">
+        <input name="username" value="{{ username or '' }}" required autofocus>
       </div>
       <div class="form-group">
         <label>Mật khẩu</label>
-        <input name="password" type="password" required>
+        <input type="password" name="password" required>
       </div>
       <button class="btn-primary wide" type="submit">ĐĂNG NHẬP</button>
     </form>
-    <div class="auth-alt">Chưa có tài khoản? <a href="/register?next={{ next_url or '/' }}">Đăng ký ngay</a></div>
+    <div class="auth-alt">Chưa có tài khoản? <a href="/register?next={{ next_url }}">Đăng ký ngay</a></div>
   </div>
 </div>
 {% endblock %}
@@ -2901,26 +2900,26 @@ def create_app():
 {% block content %}
 <div class="auth-wrap">
   <div class="auth-card">
-    <h1>Tạo tài khoản</h1>
-    <div class="sub">Đăng ký miễn phí để lưu phim yêu thích.</div>
+    <h1>Đăng ký</h1>
+    <div class="sub">Tạo tài khoản KRYZON miễn phí</div>
     {% if error %}<div class="form-error">{{ error }}</div>{% endif %}
     <form method="post" action="/register">
-      <input type="hidden" name="next" value="{{ next_url or '/' }}">
+      <input type="hidden" name="next" value="{{ next_url }}">
       <div class="form-group">
         <label>Tên đăng nhập</label>
-        <input name="username" required autofocus value="{{ username or '' }}">
+        <input name="username" value="{{ username or '' }}" required minlength="3" autofocus>
       </div>
       <div class="form-group">
-        <label>Mật khẩu (≥ 6 ký tự)</label>
-        <input name="password" type="password" required minlength="6">
+        <label>Mật khẩu</label>
+        <input type="password" name="password" required minlength="6">
       </div>
       <div class="form-group">
         <label>Xác nhận mật khẩu</label>
-        <input name="password2" type="password" required minlength="6">
+        <input type="password" name="password2" required>
       </div>
-      <button class="btn-primary wide" type="submit">ĐĂNG KÝ</button>
+      <button class="btn-primary wide" type="submit">TẠO TÀI KHOẢN</button>
     </form>
-    <div class="auth-alt">Đã có tài khoản? <a href="/login?next={{ next_url or '/' }}">Đăng nhập</a></div>
+    <div class="auth-alt">Đã có tài khoản? <a href="/login?next={{ next_url }}">Đăng nhập</a></div>
   </div>
 </div>
 {% endblock %}
@@ -2932,62 +2931,42 @@ def create_app():
 <div class="page-head">
   <div>
     <h1 class="page-title">Tài <span>khoản</span></h1>
-    <div class="page-sub">Quản lý tài khoản và phim yêu thích</div>
+    <div class="page-sub">Quản lý thông tin cá nhân</div>
   </div>
 </div>
 <div class="account-grid">
   <div class="panel">
-    <h3>Thông tin tài khoản</h3>
-    <div class="info-row"><span>User ID</span><span>#{{ current_user.user_id }}</span></div>
-    <div class="info-row"><span>Tên đăng nhập</span><span>{{ current_user.username }}</span></div>
-    <div class="info-row"><span>Ngày tạo</span><span>{{ current_user.created_at or '—' }}</span></div>
-    <div class="info-row"><span>Số phim yêu thích</span><span>{{ fav_count }}</span></div>
-    <div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap;">
-      <a class="btn-primary small" href="/favorites">XEM YÊU THÍCH</a>
-      <a class="btn-outline-small" href="/logout">ĐĂNG XUẤT</a>
-    </div>
-  </div>
-
-  <div class="panel">
-    <h3>Đổi mật khẩu</h3>
-    {% if pw_error %}<div class="form-error">{{ pw_error }}</div>{% endif %}
-    {% if pw_success %}<div class="form-success">{{ pw_success }}</div>{% endif %}
-    <form method="post" action="/account/change-password">
-      <div class="form-group">
-        <label>Mật khẩu hiện tại</label>
-        <input name="current_password" type="password" required>
-      </div>
-      <div class="form-group">
-        <label>Mật khẩu mới (≥ 6 ký tự)</label>
-        <input name="new_password" type="password" required minlength="6">
-      </div>
-      <div class="form-group">
-        <label>Xác nhận mật khẩu mới</label>
-        <input name="new_password2" type="password" required minlength="6">
-      </div>
-      <button class="btn-primary wide" type="submit">ĐỔI MẬT KHẨU</button>
+    <h3>Thông tin</h3>
+    <div class="info-row"><span>Tên đăng nhập</span><span><strong>{{ current_user.username }}</strong></span></div>
+    <div class="info-row"><span>Ngày tạo</span><span>{{ current_user.created_at }}</span></div>
+    <div class="info-row"><span>Phim yêu thích</span><span><strong>{{ fav_count }}</strong></span></div>
+    <div class="info-row"><span>Nguồn dữ liệu</span><span>{{ current_user.source|upper }}</span></div>
+    <form method="post" action="/logout" style="margin-top:16px;">
+      <button class="btn-outline wide" type="submit">ĐĂNG XUẤT</button>
     </form>
   </div>
-
-  <div class="panel" style="grid-column:1/-1;">
-    <h3>Xóa tài khoản</h3>
+  <div class="panel">
+    <h3>Đổi mật khẩu</h3>
+    {% if pwd_error %}<div class="form-error">{{ pwd_error }}</div>{% endif %}
+    {% if pwd_success %}<div class="form-success">{{ pwd_success }}</div>{% endif %}
+    <form method="post" action="/account/password">
+      <div class="form-group"><label>Mật khẩu hiện tại</label><input type="password" name="current" required></div>
+      <div class="form-group"><label>Mật khẩu mới</label><input type="password" name="new" required minlength="6"></div>
+      <div class="form-group"><label>Xác nhận mật khẩu mới</label><input type="password" name="new2" required></div>
+      <button class="btn-primary wide" type="submit">ĐỔI MẬT KHẨU</button>
+    </form>
+    <h3 style="margin-top:24px;color:var(--danger-ink);">Xóa tài khoản</h3>
     {% if del_error %}<div class="form-error">{{ del_error }}</div>{% endif %}
-    <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px;">
-      Hành động này không thể hoàn tác. Toàn bộ phim yêu thích sẽ bị xóa khỏi tài khoản.
-    </p>
-    <form method="post" action="/account/delete" onsubmit="return confirm('Bạn có chắc muốn xóa tài khoản?')">
-      <div class="form-group">
-        <label>Nhập mật khẩu để xác nhận</label>
-        <input name="password" type="password" required>
-      </div>
-      <button class="btn-outline wide" type="submit" style="border-color:var(--danger-border);color:var(--danger-ink)">XÓA TÀI KHOẢN</button>
+    <form method="post" action="/account/delete">
+      <div class="form-group"><label>Xác nhận mật khẩu</label><input type="password" name="password" required></div>
+      <button class="btn-outline wide" type="submit" style="border-color:var(--danger-border);color:var(--danger-ink);">XÓA TÀI KHOẢN</button>
     </form>
   </div>
 </div>
 {% endblock %}
 """
 
-    env = Environment(loader=DictLoader({
+    templates_env = Environment(loader=DictLoader({
         "base.html": BASE_HTML,
         "macros.html": MACROS_HTML,
         "home.html": HOME_HTML,
@@ -3001,372 +2980,482 @@ def create_app():
         "register.html": REGISTER_HTML,
         "account.html": ACCOUNT_HTML,
     }))
-
-    SORT_LABELS = {
-        "count_desc": "Nhiều lượt đánh giá",
-        "rating_desc": "Điểm cao nhất",
-        "year_desc": "Năm mới nhất",
-        "year_asc": "Năm cũ nhất",
-        "title_asc": "Tên A → Z",
-        "title_desc": "Tên Z → A",
-    }
+    templates_env.globals["enumerate"] = enumerate
+    templates_env.filters["quote"] = lambda s: quote(str(s) if s is not None else "")
 
     app = FastAPI(title="KRYZON MovieMatch")
 
-    def _render(template_name: str, **ctx) -> HTMLResponse:
-        html = env.get_template(template_name).render(**ctx)
+    def _base_ctx(request, current_user, fav_count=0, header_q=""):
+        return {
+            "request": request,
+            "current_user": current_user,
+            "nav_genres": get_nav_genres(),
+            "fav_count": fav_count,
+            "header_q": header_q,
+        }
+
+    def _render(template_name: str, ctx: dict) -> HTMLResponse:
+        html = templates_env.get_template(template_name).render(**ctx)
         return HTMLResponse(html)
 
-    def _ctx(request: Request, db, **extra) -> dict:
-        user = get_current_user(request, db)
-        fav_ids = get_favorite_ids(db, user) if user else set()
-        nav_genres = get_categories_cached(db)
-        base = {
-            "request": request,
-            "current_user": user,
-            "fav_ids": fav_ids,
-            "fav_count": len(fav_ids) if user else 0,
-            "nav_genres": nav_genres,
-            "header_q": "",
-        }
-        base.update(extra)
-        return base
-
-    # ------------------------------------------------------------------
-    # HEALTH
-    # ------------------------------------------------------------------
-
-    @app.get("/health")
-    def health():
-        return JSONResponse({
-            "status": "ok",
-            "db_ready": RUNTIME["db_ready"],
-            "csv_movie_count": RUNTIME["csv_movie_count"],
-            "source_dir": str(SOURCE_DIR),
-        })
-
-    # ------------------------------------------------------------------
-    # HOME
-    # ------------------------------------------------------------------
+    # ====================================================================
+    # ROUTES
+    # ====================================================================
 
     @app.get("/", response_class=HTMLResponse)
     def home(request: Request, db=Depends(get_db)):
-        genres = get_categories_cached(db)
-        # Hero slides — chỉ phim có ảnh
+        current_user = get_current_user(request, db)
+        fav_ids = get_favorite_ids(db, current_user) if current_user else set()
+
         slides = []
         for mid in FEATURED_IDS:
             m = get_movie_service(db, mid)
             if not m:
                 continue
-            main, accent = split_hero_title(m["title"])
+            title_main, title_accent = split_hero_title(m["title"])
             slides.append({
                 "movie": m,
-                "poster_url": m.get("poster_url"),
-                "backdrop_url": m.get("backdrop_url"),
-                "title_main": main or m["clean_title"],
-                "title_accent": accent,
+                "title_main": title_main or m["clean_title"],
+                "title_accent": title_accent,
+                "description": m["synopsis"],
                 "rating10": m["rating10"],
                 "duration": m["duration_label"],
                 "year": m["year"] or "N/A",
-                "description": m["synopsis"],
+                "poster_url": m["poster_url"],
+                "backdrop_url": m["backdrop_url"],
             })
 
-        new_movies, _ = list_movies_service(db, sort="year_desc", page=1, page_size=12)
-        hot_movies, _ = list_movies_service(db, sort="count_desc", page=1, page_size=12)
+        new_movies, _ = list_movies_service(db, sort="year_desc", page=1, page_size=8)
+        hot_movies, _ = list_movies_service(db, sort="count_desc", page=1, page_size=8)
 
-        return _render("home.html", **_ctx(
-            request, db,
-            slides=slides,
-            new_movies=new_movies,
-            hot_movies=hot_movies,
-            genres=genres,
-        ))
-
-    # ------------------------------------------------------------------
-    # MOVIES LIST
-    # ------------------------------------------------------------------
+        ctx = _base_ctx(
+            request, current_user,
+            fav_count=len(fav_ids) if current_user else 0,
+        )
+        ctx.update({
+            "slides": slides,
+            "new_movies": new_movies,
+            "hot_movies": hot_movies,
+            "genres": get_nav_genres(),
+            "fav_ids": fav_ids,
+        })
+        return _render("home.html", ctx)
 
     @app.get("/movies", response_class=HTMLResponse)
-    def movies_page(
-        request: Request, db=Depends(get_db),
-        q: str = "", genre: str = "", sort: str = "count_desc", page: int = 1,
+    def movies_list(
+        request: Request,
+        q: str = Query(""),
+        genre: str = Query(""),
+        sort: str = Query("count_desc"),
+        page: int = Query(1),
+        db=Depends(get_db),
     ):
-        page = max(1, int(page))
+        current_user = get_current_user(request, db)
+        fav_ids = get_favorite_ids(db, current_user) if current_user else set()
+
         page_size = 24
         movies, total = list_movies_service(
             db, q=q, category_slug=genre, sort=sort, page=page, page_size=page_size
         )
         total_pages = max(1, (total + page_size - 1) // page_size)
         pages = pagination_pages(page, total_pages)
-        genres = get_categories_cached(db)
-        return _render("movies.html", **_ctx(
-            request, db,
-            movies=movies, total=total, q=q,
-            selected_genre=genre, sort=sort,
-            page=page, total_pages=total_pages, pages=pages,
-            genres=genres, header_q=q,
-        ))
 
-    # ------------------------------------------------------------------
-    # MOVIE DETAIL
-    # ------------------------------------------------------------------
+        ctx = _base_ctx(
+            request, current_user,
+            fav_count=len(fav_ids) if current_user else 0,
+        )
+        ctx.update({
+            "movies": movies,
+            "total": total,
+            "q": q,
+            "selected_genre": genre,
+            "sort": sort,
+            "page": page,
+            "total_pages": total_pages,
+            "pages": pages,
+            "genres": get_nav_genres(),
+            "fav_ids": fav_ids,
+        })
+        return _render("movies.html", ctx)
 
     @app.get("/movie/{movie_id}", response_class=HTMLResponse)
     def movie_detail(movie_id: int, request: Request, db=Depends(get_db)):
+        current_user = get_current_user(request, db)
         movie = get_movie_service(db, movie_id)
         if not movie:
-            return HTMLResponse("<h1>Không tìm thấy phim</h1>", status_code=404)
+            return HTMLResponse(
+                "<h1>404 — Không tìm thấy phim</h1><p><a href='/movies'>Quay lại danh sách</a></p>",
+                status_code=404,
+            )
+        fav_ids = get_favorite_ids(db, current_user) if current_user else set()
         similar = get_similar_service(db, movie_id, limit=12)
-        return _render("movie_detail.html", **_ctx(
-            request, db, movie=movie, similar=similar,
-        ))
 
-    # ------------------------------------------------------------------
-    # GENRES
-    # ------------------------------------------------------------------
+        ctx = _base_ctx(
+            request, current_user,
+            fav_count=len(fav_ids) if current_user else 0,
+        )
+        ctx.update({
+            "movie": movie,
+            "similar": similar,
+            "fav_ids": fav_ids,
+        })
+        return _render("movie_detail.html", ctx)
 
     @app.get("/genres", response_class=HTMLResponse)
-    def genres_page(request: Request, db=Depends(get_db)):
-        genres = get_categories_cached(db)
-        return _render("genres.html", **_ctx(request, db, genres=genres))
+    def genres_list(request: Request, db=Depends(get_db)):
+        current_user = get_current_user(request, db)
+        fav_ids = get_favorite_ids(db, current_user) if current_user else set()
+        ctx = _base_ctx(
+            request, current_user,
+            fav_count=len(fav_ids) if current_user else 0,
+        )
+        ctx.update({"genres": get_nav_genres()})
+        return _render("genres.html", ctx)
 
     @app.get("/genres/{slug}", response_class=HTMLResponse)
     def genre_detail(
-        slug: str, request: Request, db=Depends(get_db),
-        q: str = "", sort: str = "count_desc", page: int = 1,
+        slug: str,
+        request: Request,
+        q: str = Query(""),
+        sort: str = Query("count_desc"),
+        page: int = Query(1),
+        db=Depends(get_db),
     ):
         cat = CATEGORY_BY_SLUG.get(slug)
         if not cat:
-            return HTMLResponse("<h1>Không tìm thấy thể loại</h1>", status_code=404)
-        page = max(1, int(page))
+            return HTMLResponse(
+                "<h1>404 — Không tìm thấy thể loại</h1><p><a href='/genres'>Xem tất cả thể loại</a></p>",
+                status_code=404,
+            )
+
+        current_user = get_current_user(request, db)
+        fav_ids = get_favorite_ids(db, current_user) if current_user else set()
+
         page_size = 24
         movies, total = list_movies_service(
             db, q=q, category_slug=slug, sort=sort, page=page, page_size=page_size
         )
         total_pages = max(1, (total + page_size - 1) // page_size)
         pages = pagination_pages(page, total_pages)
-        return _render("genre_detail.html", **_ctx(
-            request, db,
-            category=cat, movies=movies, total=total, q=q,
-            sort=sort, sort_label=SORT_LABELS.get(sort, sort),
-            page=page, total_pages=total_pages, pages=pages,
-            header_q=q,
-        ))
 
-    # ------------------------------------------------------------------
-    # SEARCH
-    # ------------------------------------------------------------------
+        ctx = _base_ctx(
+            request, current_user,
+            fav_count=len(fav_ids) if current_user else 0,
+        )
+        ctx.update({
+            "category": {
+                "slug": cat["slug"],
+                "name": cat["name"],
+                "vn": cat["vn"],
+            },
+            "movies": movies,
+            "total": total,
+            "q": q,
+            "sort": sort,
+            "page": page,
+            "total_pages": total_pages,
+            "pages": pages,
+            "fav_ids": fav_ids,
+        })
+        return _render("genre_detail.html", ctx)
 
     @app.get("/search", response_class=HTMLResponse)
-    def search_page(
-        request: Request, db=Depends(get_db),
-        q: str = "", page: int = 1,
+    def search(
+        request: Request,
+        q: str = Query(""),
+        page: int = Query(1),
+        db=Depends(get_db),
     ):
-        page = max(1, int(page))
+        current_user = get_current_user(request, db)
+        fav_ids = get_favorite_ids(db, current_user) if current_user else set()
+
         page_size = 24
+        movies = []
+        total = 0
         if q.strip():
             movies, total = list_movies_service(
                 db, q=q, sort="count_desc", page=page, page_size=page_size
             )
-        else:
-            movies, total = [], 0
-        total_pages = max(1, (total + page_size - 1) // page_size) if total else 1
-        pages = pagination_pages(page, total_pages) if total > page_size else []
-        return _render("search.html", **_ctx(
-            request, db,
-            movies=movies, total=total, q=q,
-            page=page, total_pages=total_pages, pages=pages,
-            header_q=q,
-        ))
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        pages = pagination_pages(page, total_pages)
 
-    # ------------------------------------------------------------------
-    # FAVORITES
-    # ------------------------------------------------------------------
+        ctx = _base_ctx(
+            request, current_user,
+            fav_count=len(fav_ids) if current_user else 0,
+            header_q=q,
+        )
+        ctx.update({
+            "q": q,
+            "movies": movies,
+            "total": total,
+            "page": page,
+            "total_pages": total_pages,
+            "pages": pages,
+            "fav_ids": fav_ids,
+        })
+        return _render("search.html", ctx)
 
     @app.get("/favorites", response_class=HTMLResponse)
-    def favorites_page(request: Request, db=Depends(get_db)):
-        user = get_current_user(request, db)
-        if not user:
-            return _render("favorites.html", **_ctx(request, db, movies=[]))
-        ids = get_favorite_ids_ordered(db, user)
-        movies = get_movies_by_ids_service(db, ids)
-        return _render("favorites.html", **_ctx(request, db, movies=movies))
+    def favorites_list(request: Request, db=Depends(get_db)):
+        current_user = get_current_user(request, db)
+        movies = []
+        fav_ids = set()
+        if current_user:
+            fav_id_list = get_favorite_ids_ordered(db, current_user)
+            fav_ids = set(fav_id_list)
+            if fav_id_list:
+                movies = get_movies_by_ids_service(db, fav_id_list)
 
-    @app.post("/favorites/toggle/{movie_id}")
-    def favorites_toggle_form(movie_id: int, request: Request, db=Depends(get_db), next: str = Form("/favorites")):
-        user = get_current_user(request, db)
-        if not user:
-            return RedirectResponse(f"/login?next={quote(safe_next(next))}", status_code=303)
-        toggle_favorite_service(db, user, movie_id)
-        return RedirectResponse(safe_next(next), status_code=303)
+        ctx = _base_ctx(
+            request, current_user,
+            fav_count=len(fav_ids) if current_user else 0,
+        )
+        ctx.update({
+            "movies": movies,
+            "fav_ids": fav_ids,
+        })
+        return _render("favorites.html", ctx)
 
-    @app.post("/api/favorites/toggle/{movie_id}")
-    def favorites_toggle_api(movie_id: int, request: Request, db=Depends(get_db)):
-        user = get_current_user(request, db)
-        if not user:
-            return JSONResponse({"detail": "Vui lòng đăng nhập"}, status_code=401)
-        favorited, count = toggle_favorite_service(db, user, movie_id)
-        return JSONResponse({"favorited": bool(favorited), "count": int(count)})
-
-    # ------------------------------------------------------------------
-    # AUTH
-    # ------------------------------------------------------------------
+    # ---- AUTH ----
 
     @app.get("/login", response_class=HTMLResponse)
-    def login_page(request: Request, db=Depends(get_db), next: str = Query("/")):
-        return _render("login.html", **_ctx(
-            request, db, error=None, username="", next_url=safe_next(next),
-        ))
+    def login_page(
+        request: Request,
+        next: str = Query("/"),
+        error: str = Query(""),
+        username: str = Query(""),
+    ):
+        ctx = {
+            "request": request,
+            "current_user": None,
+            "nav_genres": get_nav_genres(),
+            "fav_count": 0,
+            "header_q": "",
+            "next_url": safe_next(next),
+            "error": error,
+            "success": "",
+            "username": username,
+        }
+        return _render("login.html", ctx)
 
     @app.post("/login")
     def login_submit(
-        request: Request, db=Depends(get_db),
-        username: str = Form(...), password: str = Form(...),
+        request: Request,
+        username: str = Form(...),
+        password: str = Form(...),
         next: str = Form("/"),
+        db=Depends(get_db),
     ):
+        safe = safe_next(next)
         user = authenticate_user(db, username, password)
         if not user:
-            return _render("login.html", **_ctx(
-                request, db, error="Sai tên đăng nhập hoặc mật khẩu.",
-                username=username, next_url=safe_next(next),
-            ))
+            return RedirectResponse(
+                f"/login?error=Mật+khẩu+hoặc+tài+khoản+không+đúng"
+                f"&next={quote(safe)}&username={quote(username)}",
+                status_code=303,
+            )
         token = make_session_token(user["user_id"], user["username"])
-        resp = RedirectResponse(safe_next(next), status_code=303)
+        resp = RedirectResponse(safe, status_code=303)
         resp.set_cookie(
-            "mm_session", token, httponly=True, samesite="lax",
-            max_age=60 * 60 * 24 * 30, path="/",
+            "mm_session", token,
+            httponly=True, samesite="lax",
+            max_age=60 * 60 * 24 * 30,
         )
         return resp
 
     @app.get("/register", response_class=HTMLResponse)
-    def register_page(request: Request, db=Depends(get_db), next: str = Query("/")):
-        return _render("register.html", **_ctx(
-            request, db, error=None, username="", next_url=safe_next(next),
-        ))
+    def register_page(
+        request: Request,
+        next: str = Query("/"),
+        error: str = Query(""),
+        username: str = Query(""),
+    ):
+        ctx = {
+            "request": request,
+            "current_user": None,
+            "nav_genres": get_nav_genres(),
+            "fav_count": 0,
+            "header_q": "",
+            "next_url": safe_next(next),
+            "error": error,
+            "username": username,
+        }
+        return _render("register.html", ctx)
 
     @app.post("/register")
     def register_submit(
-        request: Request, db=Depends(get_db),
-        username: str = Form(...), password: str = Form(...),
-        password2: str = Form(...), next: str = Form("/"),
+        request: Request,
+        username: str = Form(...),
+        password: str = Form(...),
+        password2: str = Form(...),
+        next: str = Form("/"),
+        db=Depends(get_db),
     ):
-        def _err(msg):
-            return _render("register.html", **_ctx(
-                request, db, error=msg, username=username,
-                next_url=safe_next(next),
-            ))
-        if len(username.strip()) < 3:
-            return _err("Tên đăng nhập phải có ít nhất 3 ký tự.")
+        safe = safe_next(next)
+        uname = username.strip()
+        if len(uname) < 3:
+            return RedirectResponse(
+                f"/register?error=Tên+đăng+nhập+phải+từ+3+ký+tự"
+                f"&next={quote(safe)}&username={quote(uname)}",
+                status_code=303,
+            )
         if len(password) < 6:
-            return _err("Mật khẩu phải có ít nhất 6 ký tự.")
+            return RedirectResponse(
+                f"/register?error=Mật+khẩu+phải+từ+6+ký+tự"
+                f"&next={quote(safe)}&username={quote(uname)}",
+                status_code=303,
+            )
         if password != password2:
-            return _err("Mật khẩu xác nhận không khớp.")
-        user, err = create_user_account(db, username, password)
+            return RedirectResponse(
+                f"/register?error=Mật+khẩu+xác+nhận+không+khớp"
+                f"&next={quote(safe)}&username={quote(uname)}",
+                status_code=303,
+            )
+        user, err = create_user_account(db, uname, password)
         if err:
-            return _err(err)
+            return RedirectResponse(
+                f"/register?error={quote(err)}&next={quote(safe)}&username={quote(uname)}",
+                status_code=303,
+            )
         token = make_session_token(user["user_id"], user["username"])
-        resp = RedirectResponse(safe_next(next), status_code=303)
+        resp = RedirectResponse(safe, status_code=303)
         resp.set_cookie(
-            "mm_session", token, httponly=True, samesite="lax",
-            max_age=60 * 60 * 24 * 30, path="/",
+            "mm_session", token,
+            httponly=True, samesite="lax",
+            max_age=60 * 60 * 24 * 30,
         )
         return resp
 
-    @app.get("/logout")
+    @app.post("/logout")
     def logout():
         resp = RedirectResponse("/", status_code=303)
-        resp.delete_cookie("mm_session", path="/")
+        resp.delete_cookie("mm_session")
         return resp
 
-    # ------------------------------------------------------------------
-    # ACCOUNT
-    # ------------------------------------------------------------------
+    # ---- ACCOUNT ----
 
     @app.get("/account", response_class=HTMLResponse)
-    def account_page(request: Request, db=Depends(get_db)):
-        user = get_current_user(request, db)
-        if not user:
-            return RedirectResponse("/login?next=/account", status_code=303)
-        return _render("account.html", **_ctx(
-            request, db,
-            pw_error=None, pw_success=None, del_error=None,
-        ))
-
-    @app.post("/account/change-password", response_class=HTMLResponse)
-    def account_change_pw(
-        request: Request, db=Depends(get_db),
-        current_password: str = Form(...),
-        new_password: str = Form(...),
-        new_password2: str = Form(...),
+    def account_page(
+        request: Request,
+        db=Depends(get_db),
+        pwd_error: str = Query(""),
+        pwd_success: str = Query(""),
+        del_error: str = Query(""),
     ):
-        user = get_current_user(request, db)
-        if not user:
+        current_user = get_current_user(request, db)
+        if not current_user:
             return RedirectResponse("/login?next=/account", status_code=303)
-        if len(new_password) < 6:
-            return _render("account.html", **_ctx(
-                request, db, pw_error="Mật khẩu mới phải có ít nhất 6 ký tự.",
-                pw_success=None, del_error=None,
-            ))
-        if new_password != new_password2:
-            return _render("account.html", **_ctx(
-                request, db, pw_error="Mật khẩu xác nhận không khớp.",
-                pw_success=None, del_error=None,
-            ))
-        err = change_password_service(db, user, current_password, new_password)
-        if err:
-            return _render("account.html", **_ctx(
-                request, db, pw_error=err, pw_success=None, del_error=None,
-            ))
-        return _render("account.html", **_ctx(
-            request, db, pw_error=None, pw_success="Đổi mật khẩu thành công.",
-            del_error=None,
-        ))
+        fav_count = len(get_favorite_ids(db, current_user))
+        ctx = _base_ctx(request, current_user, fav_count=fav_count)
+        ctx.update({
+            "pwd_error": pwd_error,
+            "pwd_success": pwd_success,
+            "del_error": del_error,
+        })
+        return _render("account.html", ctx)
 
-    @app.post("/account/delete", response_class=HTMLResponse)
+    @app.post("/account/password")
+    def account_password(
+        request: Request,
+        current: str = Form(...),
+        new: str = Form(...),
+        new2: str = Form(...),
+        db=Depends(get_db),
+    ):
+        current_user = get_current_user(request, db)
+        if not current_user:
+            return RedirectResponse("/login?next=/account", status_code=303)
+        if new != new2:
+            return RedirectResponse(
+                f"/account?pwd_error={quote('Mật khẩu xác nhận không khớp')}",
+                status_code=303,
+            )
+        if len(new) < 6:
+            return RedirectResponse(
+                f"/account?pwd_error={quote('Mật khẩu phải từ 6 ký tự')}",
+                status_code=303,
+            )
+        err = change_password_service(db, current_user, current, new)
+        if err:
+            return RedirectResponse(
+                f"/account?pwd_error={quote(err)}", status_code=303
+            )
+        return RedirectResponse(
+            f"/account?pwd_success={quote('Đổi mật khẩu thành công')}",
+            status_code=303,
+        )
+
+    @app.post("/account/delete")
     def account_delete(
-        request: Request, db=Depends(get_db),
+        request: Request,
         password: str = Form(...),
+        db=Depends(get_db),
     ):
-        user = get_current_user(request, db)
-        if not user:
-            return RedirectResponse("/login?next=/account", status_code=303)
-        err = delete_account_service(db, user, password)
+        current_user = get_current_user(request, db)
+        if not current_user:
+            return RedirectResponse("/login", status_code=303)
+        err = delete_account_service(db, current_user, password)
         if err:
-            return _render("account.html", **_ctx(
-                request, db, pw_error=None, pw_success=None, del_error=err,
-            ))
+            return RedirectResponse(
+                f"/account?del_error={quote(err)}", status_code=303
+            )
         resp = RedirectResponse("/", status_code=303)
-        resp.delete_cookie("mm_session", path="/")
+        resp.delete_cookie("mm_session")
         return resp
+
+    # ---- API ----
+
+    @app.post("/api/favorites/toggle/{movie_id}")
+    def api_toggle_favorite(
+        movie_id: int,
+        request: Request,
+        db=Depends(get_db),
+    ):
+        current_user = get_current_user(request, db)
+        if not current_user:
+            return JSONResponse(
+                {"detail": "Chưa đăng nhập"}, status_code=401
+            )
+        favorited, count = toggle_favorite_service(
+            db, current_user, movie_id
+        )
+        return JSONResponse({"favorited": favorited, "count": count})
+
+    @app.get("/healthz")
+    def healthz():
+        return JSONResponse({
+            "status": "ok",
+            "db_ready": RUNTIME["db_ready"],
+            "csv_movie_count": RUNTIME["csv_movie_count"],
+        })
 
     return app
 
 
 # ============================================================================
-# ENTRY POINT
+# CLI ENTRY
 # ============================================================================
 
-def serve() -> None:
-    import uvicorn
-    app = create_app()
-    port = int(os.getenv("PORT", "8000"))
-    print(f"[MovieMatch] INFO: http://127.0.0.1:{port}/  (health: /health)")
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info")
-
-
-def main() -> None:
-    cmd = sys.argv[1].lower() if len(sys.argv) > 1 else "serve"
-    if cmd == "build":
-        build_pipeline()
-    elif cmd == "load":
-        load_db()
-    elif cmd == "serve":
-        serve()
-    elif cmd == "help":
-        print_setup_help()
-    else:
-        print(f"Unknown command: {cmd}")
-        print_setup_help()
+def main():
+    if len(sys.argv) >= 2:
+        cmd = sys.argv[1].lower()
+        if cmd == "build":
+            build_pipeline()
+            return
+        if cmd == "load":
+            load_db()
+            return
+        if cmd == "serve":
+            import uvicorn
+            app = create_app()
+            port = int(os.getenv("PORT", "8000"))
+            print(f"[MovieMatch] INFO: Serving on http://0.0.0.0:{port}")
+            uvicorn.run(app, host="0.0.0.0", port=port)
+            return
+        if cmd == "help":
+            print_setup_help()
+            return
+    print_setup_help()
 
 
 if __name__ == "__main__":
