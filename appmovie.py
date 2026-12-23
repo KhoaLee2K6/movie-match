@@ -2827,13 +2827,34 @@ def create_app():
     return app
 
 
-# ============================================================================
-# CLI
-# ============================================================================
+# ---------------------------------------------------------------------------
+# Module-level ASGI app (for uvicorn / Render)
+# Skip tạo app khi chạy CLI build/load để tránh khởi tạo DB + CSV load thừa
+# ---------------------------------------------------------------------------
+_SKIP_APP_CREATION = len(sys.argv) >= 2 and sys.argv[1] in ("build", "load")
+
+if _SKIP_APP_CREATION:
+    app = None
+else:
+    app = create_app()
+
+
+# ---------------------------------------------------------------------------
+# Module-level ASGI app (for uvicorn / Render)
+# Skip tạo app khi chạy CLI build/load để tránh khởi tạo DB + CSV load thừa
+# ---------------------------------------------------------------------------
+_SKIP_APP_CREATION = len(sys.argv) >= 2 and sys.argv[1] in ("build", "load")
+
+if _SKIP_APP_CREATION:
+    app = None
+else:
+    app = create_app()
+
 
 def main():
+    global app
     if len(sys.argv) < 2:
-        print("Usage: python moviematch.py [build|load|serve]")
+        print("Usage: python appmovie.py [build|load|serve]")
         return
     cmd = sys.argv[1]
     if cmd == "build":
@@ -2841,8 +2862,9 @@ def main():
     elif cmd == "load":
         load_db()
     elif cmd == "serve":
+        if app is None:
+            app = create_app()
         import uvicorn
-        app = create_app()
         uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
     else:
         print(f"Unknown command: {cmd}")
